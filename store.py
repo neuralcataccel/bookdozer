@@ -80,7 +80,49 @@ def init():
             parent_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, task_id TEXT,
             state TEXT NOT NULL, report TEXT, updated REAL NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS series_voice_cast(
+            series_key TEXT PRIMARY KEY, series_name TEXT NOT NULL,
+            genre_bucket TEXT NOT NULL, voice_id TEXT NOT NULL,
+            style TEXT NOT NULL DEFAULT 'natural', pace REAL NOT NULL DEFAULT 1.0,
+            source TEXT NOT NULL DEFAULT 'auto', updated REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS catalog_priority(
+            book_id INTEGER PRIMARY KEY, work_key TEXT NOT NULL,
+            duplicate_count INTEGER NOT NULL DEFAULT 1,
+            tier INTEGER NOT NULL, score REAL NOT NULL,
+            status TEXT NOT NULL, reasons TEXT NOT NULL,
+            genre_bucket TEXT NOT NULL, assigned_voice TEXT NOT NULL,
+            assigned_style TEXT NOT NULL DEFAULT 'natural',
+            assigned_pace REAL NOT NULL DEFAULT 1.0,
+            already_owned_audio INTEGER NOT NULL DEFAULT 0,
+            preflight_json TEXT, updated REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS catalog_priority_rank ON catalog_priority(status, tier, score DESC);
+        CREATE TABLE IF NOT EXISTS batch_jobs(
+            id TEXT PRIMARY KEY, book_id INTEGER NOT NULL, edition_key TEXT NOT NULL,
+            work_key TEXT NOT NULL, title TEXT NOT NULL, author TEXT NOT NULL,
+            voice_id TEXT NOT NULL, genre_bucket TEXT NOT NULL,
+            status TEXT NOT NULL, priority_score REAL NOT NULL DEFAULT 0,
+            packet_path TEXT, drive_bundle TEXT,
+            chapters_done INTEGER NOT NULL DEFAULT 0, chapters_total INTEGER NOT NULL DEFAULT 0,
+            audio_seconds REAL NOT NULL DEFAULT 0, cu_estimate REAL NOT NULL DEFAULT 0,
+            qa_summary TEXT, error TEXT, created REAL NOT NULL, updated REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS batch_jobs_status ON batch_jobs(status, priority_score DESC);
         ''')
+        existing_cols = {r[1] for r in con.execute('PRAGMA table_info(books)')}
+        for col, ddl in [
+            ('author_sort', 'TEXT'),
+            ('rating', 'INTEGER'),
+            ('tags', 'TEXT'),
+            ('publisher', 'TEXT'),
+            ('pubdate', 'TEXT'),
+            ('identifiers', 'TEXT'),
+            ('want_to_read', 'INTEGER'),
+            ('priority_list', 'INTEGER'),
+        ]:
+            if col not in existing_cols:
+                con.execute(f'ALTER TABLE books ADD COLUMN {col} {ddl}')
         con.execute("INSERT OR IGNORE INTO meta VALUES ('csrf',?)", (secrets.token_urlsafe(32),))
         con.execute("INSERT OR IGNORE INTO meta VALUES ('auto_quality_since',?)", (str(time.time()),))
 

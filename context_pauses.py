@@ -19,11 +19,32 @@ REVIEW_INSTRUCTIONS = BASE_INSTRUCTIONS + (
     'Judge only the marked passage assigned to THIS question; other marked passages refer to other boundaries.')
 
 POLICY = {'schema':4,'name':'jev-two-level-tight','rules':digest([CHOICES,TIGHT,FLOW,SENTENCE_INSTRUCTIONS,PARAGRAPH_INSTRUCTIONS,REVIEW_INSTRUCTIONS]),
-          'paragraph_review_contract':2,'model':jev_client.MODEL,'targets_ms':TIGHT,'max_paragraph_characters':4000,'max_boundaries':18}
+          'paragraph_review_contract':2,'model':'typesafe/jev-1.13','targets_ms':TIGHT,'max_paragraph_characters':4000,'max_boundaries':18}
+
+BATCHED_INSTRUCTIONS = BASE_INSTRUCTIONS + (
+    ' Evaluate this boundary inside its full paragraph and neighboring context. '
+    'Avoid stacking multiple long holds in one paragraph; at most one reflection/scene hold will be kept. '
+    'Judge ONLY the boundary tag assigned to THIS question.')
+
+POLICY_BATCHED = {
+    'schema': 5,
+    'name': 'pplx-batched-paragraph-v5',
+    'rules': digest([CHOICES, TIGHT, BATCHED_INSTRUCTIONS]),
+    'model': jev_client.PAUSE_MODEL,
+    'targets_ms': TIGHT,
+    'max_paragraph_characters': 4000,
+    'max_boundaries': 18,
+    'batch_size': 16,
+}
 
 
-def attach(options, enabled=True):
+def attach(options, enabled=True, mode='two_level'):
     if not enabled:return options
+    if mode == 'batched':
+        return {**options, '_pause_policy': json.loads(json.dumps(POLICY_BATCHED))}
+    if mode == 'rules':
+        import rule_pauses
+        return {**options, '_pause_policy': json.loads(json.dumps(rule_pauses.POLICY))}
     return {**options,'_pause_policy':json.loads(json.dumps(POLICY))}
 
 
@@ -69,7 +90,42 @@ def realizable(alternatives,gaps):
 
 
 def validate_policy(options):
-    if options.get('_pause_policy')!=POLICY:raise ValueError('This book requires its saved contextual pause policy.')
+    import rule_pauses
+    policy = options.get('_pause_policy')
+    if policy not in (POLICY, POLICY_BATCHED, rule_pauses.POLICY):
+        raise ValueError('This book requires its saved contextual pause policy.')
+    return policy
+
+
+def batched_paragraph_payload(span, batch_rows, gaps, previous, following):
+    """Pack up to 16 editable paragraph boundaries into ONE typed Jev /decide call.
+
+    Sends the shared paragraph and neighbor context once with inline <B id="..."/>
+    markers instead of repeating full context per boundary (5-10x fewer calls/tokens).
+    """
+    marked = span['text']
+    for row in sorted(batch_rows, key=lambda r: r['offset'], reverse=True):
+        at = row['offset']
+        marked = marked[:at] + f"<{row['id']}/>" + marked[at:]
+    state = {
+        'previous_paragraph': html.escape(previous[-700:], quote=False) if previous else '',
+        'target_paragraph': html.escape(marked, quote=False),
+        'next_paragraph': html.escape(following[:700], quote=False) if following else '',
+        'existing_gaps_ms': {r['id']: gaps[r['id']]['existing_ms'] for r in batch_rows},
+    }
+    payload = question(state, BATCHED_INSTRUCTIONS + f" Judge ONLY <{batch_rows[0]['id']}/>.", CHOICES)
+    mapping = {'decision': batch_rows[0]['id']}
+    additional = {}
+    for i, row in enumerate(batch_rows[1:], 1):
+        name = f'boundary_{i}'
+        payload['questions'][name] = {
+            'type': 'choice',
+            'instructions': BATCHED_INSTRUCTIONS + f" Judge ONLY <{row['id']}/>.",
+            'criteria': CHOICES,
+        }
+        mapping[name] = row['id']
+        additional[name] = CHOICES
+    return payload, additional, mapping
 
 
 
@@ -96,7 +152,11 @@ def review_payload(span,rows,decisions,gaps,previous,following,all_rows=None):
 def chapter(job,plan,ci,wavs,index,options,check_cancel=lambda:None):
     """Keep base WAVs immutable; write adjusted copies and update retained timing offsets."""
     if not options.get('_pause_policy'):return wavs,None
-    validate_policy(options)
+    import rule_pauses
+    active_policy = validate_policy(options)
+    if active_policy == rule_pauses.POLICY:
+        return rule_pauses.apply_chapter(plan, ci, wavs, index, options)
+    is_batched = (active_policy == POLICY_BATCHED)
     root=Path(wavs[0]).parent;retained=root.parent.parent/'pause-plans';retained.mkdir(exist_ok=True)
     pcm=[];timings=[];piece_meta=[];position=0
     spans=plan['chapters'][ci]['spans'];pieces=[(s,p) for s in spans for p in s['pieces']]
@@ -106,7 +166,7 @@ def chapter(job,plan,ci,wavs,index,options,check_cancel=lambda:None):
         if rate!=24000 or data.ndim!=1:raise ValueError('Pause editing requires mono 24 kHz PCM.')
         row=json.loads(path.with_suffix('.timings.json').read_text(encoding='utf-8'))
         if (row.get('sha256')!=digest({k:v for k,v in row.items() if k!='sha256'})
-            or row['input_sha256']!=digest({'text':piece['text'],'policy':POLICY}) or row['wave_sha256']!=file_hash(path)):
+            or row['input_sha256']!=digest({'text':piece['text'],'policy':active_policy}) or row['wave_sha256']!=file_hash(path)):
             raise ValueError('Changed pause timing input/audio.')
         pcm.append(data);piece_meta.append({'path':path,'span':span,'piece':piece,'start':position,'samples':len(data)})
         timings.append(row['timings']);position+=len(data)
@@ -116,7 +176,7 @@ def chapter(job,plan,ci,wavs,index,options,check_cancel=lambda:None):
         if span['kind'].startswith('h') or span['kind']=='legacy_chunk':
             paragraphs.append({'span':span['id'],'status':'structural_or_legacy'});continue
         rows=boundaries(span,ci==len(plan['chapters'])-1 and si==len(spans)-1)
-        if len(span['text'])>POLICY['max_paragraph_characters'] or len(rows)>POLICY['max_boundaries']:
+        if len(span['text'])>active_policy['max_paragraph_characters'] or len(rows)>active_policy['max_boundaries']:
             paragraphs.append({'span':span['id'],'status':'paragraph_limit_keep_baseline'});continue
         if not rows:
             paragraphs.append({'span':span['id'],'status':'no_candidates'});continue
@@ -136,7 +196,7 @@ def chapter(job,plan,ci,wavs,index,options,check_cancel=lambda:None):
             except (ValueError,StopIteration):
                 gaps.update({r['id']:{'id':r['id'],'status':'punctuation_alignment_unavailable','existing_ms':0} for r in local})
         if set(gaps)!={r['id'] for r in rows}:raise ValueError('Pause boundaries do not cover source pieces.')
-        request_identity=digest({'policy':POLICY,'source':plan['sha256'],'span':span['id'],'rows':rows,'gaps':gaps,
+        request_identity=digest({'policy':active_policy,'source':plan['sha256'],'span':span['id'],'rows':rows,'gaps':gaps,
                                  'previous':spans[si-1]['text'] if si else '',
                                  'next':spans[si+1]['text'] if si+1<len(spans) else ''})
         saved=retained/f'{ci+1:04}-{si:05}.json'
@@ -147,29 +207,55 @@ def chapter(job,plan,ci,wavs,index,options,check_cancel=lambda:None):
         else:
             decisions={};calls=[];status='selected';selected={r['id']:{'role':'keep','target_ms':0} for r in rows}
             try:
-                for row in rows:
-                    check_cancel()
-                    answer=jev_client.decide(question({'marked_sentence':row['sentence']},SENTENCE_INSTRUCTIONS,CHOICES),job['id'],CHOICES)
-                    decisions[row['id']]=answer;calls.append(answer)
-                editable=[r for r in rows if gaps[r['id']]['status']=='mapped']
-                reviewed={}
-                # A few full-paragraph target views fit each typed request. This is
-                # one paragraph-level review, batched to bound request size/latency.
-                cursor=0
-                while cursor<len(editable):
-                    batch=editable[cursor:cursor+4]
-                    while True:
-                        payload,additional,mapping=review_payload(span,batch,decisions,gaps,
-                            html.escape(spans[si-1]['text'][-1600:],quote=False) if si else '',
-                            html.escape(spans[si+1]['text'][:1600],quote=False) if si+1<len(spans) else '',all_rows=rows)
-                        if len(json.dumps(payload,ensure_ascii=False).encode())<=24000 or len(batch)==1:break
-                        batch=batch[:-1]
-                    check_cancel()
-                    answer=jev_client.decide(payload,job['id'],CHOICES,additional_choices=additional);calls.append(answer)
-                    answers={'decision':answer['answer'],**answer.get('additional_answers',{})}
-                    if set(answers)!=set(mapping):raise ValueError('Incomplete typed paragraph review.')
-                    for name,key in mapping.items():reviewed[key]=answers[name]
-                    cursor+=len(batch)
+                if is_batched:
+                    # Skip unmapped boundaries and gaps already >= scene max; skip plain mid-sentence commas already >= breath.
+                    editable=[]
+                    for r in rows:
+                        g=gaps[r['id']]
+                        if g['status']!='mapped' or g['existing_ms']>=TIGHT['scene']:continue
+                        if span['text'][r['punctuation_offset']]==',' and g['existing_ms']>=TIGHT['breath']:continue
+                        editable.append(r)
+                    reviewed={}
+                    cursor=0
+                    prev_text=spans[si-1]['text'] if si else ''
+                    next_text=spans[si+1]['text'] if si+1<len(spans) else ''
+                    batch_limit=active_policy.get('batch_size',16)
+                    while cursor<len(editable):
+                        batch=editable[cursor:cursor+batch_limit]
+                        while True:
+                            payload,additional,mapping=batched_paragraph_payload(span,batch,gaps,prev_text,next_text)
+                            if len(json.dumps(payload,ensure_ascii=False).encode())<=24000 or len(batch)==1:break
+                            batch=batch[:-1]
+                        check_cancel()
+                        answer=jev_client.decide(payload,job['id'],CHOICES,additional_choices=additional,model=active_policy['model']);calls.append(answer)
+                        answers={'decision':answer['answer'],**answer.get('additional_answers',{})}
+                        if set(answers)!=set(mapping):raise ValueError('Incomplete batched paragraph review.')
+                        for name,key in mapping.items():reviewed[key]=answers[name]
+                        cursor+=len(batch)
+                else:
+                    for row in rows:
+                        check_cancel()
+                        answer=jev_client.decide(question({'marked_sentence':row['sentence']},SENTENCE_INSTRUCTIONS,CHOICES),job['id'],CHOICES)
+                        decisions[row['id']]=answer;calls.append(answer)
+                    editable=[r for r in rows if gaps[r['id']]['status']=='mapped']
+                    reviewed={}
+                    # A few full-paragraph target views fit each typed request. This is
+                    # one paragraph-level review, batched to bound request size/latency.
+                    cursor=0
+                    while cursor<len(editable):
+                        batch=editable[cursor:cursor+4]
+                        while True:
+                            payload,additional,mapping=review_payload(span,batch,decisions,gaps,
+                                html.escape(spans[si-1]['text'][-1600:],quote=False) if si else '',
+                                html.escape(spans[si+1]['text'][:1600],quote=False) if si+1<len(spans) else '',all_rows=rows)
+                            if len(json.dumps(payload,ensure_ascii=False).encode())<=24000 or len(batch)==1:break
+                            batch=batch[:-1]
+                        check_cancel()
+                        answer=jev_client.decide(payload,job['id'],CHOICES,additional_choices=additional,model=active_policy['model']);calls.append(answer)
+                        answers={'decision':answer['answer'],**answer.get('additional_answers',{})}
+                        if set(answers)!=set(mapping):raise ValueError('Incomplete typed paragraph review.')
+                        for name,key in mapping.items():reviewed[key]=answers[name]
+                        cursor+=len(batch)
                 long=[key for key,answer in reviewed.items() if answer['choice'] in {'reflect','scene'}]
                 strongest=max(long,key=lambda key:(reviewed[key]['confidence'],reviewed[key]['choice']=='scene')) if long else None
                 for key,answer in reviewed.items():
@@ -181,7 +267,7 @@ def chapter(job,plan,ci,wavs,index,options,check_cancel=lambda:None):
             except jev_client.Unavailable:
                 status='annotation_unavailable_keep_baseline'
             receipt={'identity':request_identity,'span':span['id'],'status':status,'selected':selected,'gaps':gaps,
-                     'calls':calls,'policy':POLICY,'source_plan_sha256':plan['sha256']}
+                     'calls':calls,'policy':active_policy,'source_plan_sha256':plan['sha256']}
             receipt['sha256']=digest(receipt);write(saved,receipt)
         paragraphs.append({'span':span['id'],'status':receipt['status'],'sha256':receipt['sha256'],
                            'unapplied':sum(g['status']!='mapped' for g in gaps.values())})
@@ -205,7 +291,7 @@ def chapter(job,plan,ci,wavs,index,options,check_cancel=lambda:None):
         chunk.update(start_seconds=offset,duration=len(adjusted)/24000)
         if inserted:chunk['pauses']=inserted
         offset+=len(adjusted)/24000
-    result={'schema':1,'policy':POLICY,'source_plan_sha256':plan['sha256'],'paragraphs':paragraphs,
+    result={'schema':1,'policy':active_policy,'source_plan_sha256':plan['sha256'],'paragraphs':paragraphs,
             'inserted_samples':sum(round(e['extra_ms']*24) for e in unique.values()),'audio_seconds':offset,
             'plan_sha256':digest(paragraphs)}
     write(retained/f'chapter-{ci+1:04}.json',result)

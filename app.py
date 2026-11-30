@@ -355,7 +355,7 @@ def home():
 
 @app.get('/api/config')
 def config():
-    return {'name': 'Booksmith', 'csrf': store.meta('csrf'), 'voices': speech.VOICES, 'default_voice': speech.DEFAULT_VOICE, 'styles': speech.STYLES, 'engine': speech.engine_label(), 'library': plex_delivery.status()['library'], 'capabilities': {'expressive_style': False,'chapter_repair':True,'contextual_pauses':bool(CONFIG.get('contextual_pauses',False)),'auditions':True,'context_pronunciation':True,'context_languages':['en-us'],'hosted_checks_available':jev_client.available(), 'supported_formats': list(catalogue.SUPPORTED)}}
+    return {'name': 'Booksmith', 'csrf': store.meta('csrf'), 'voices': speech.ORDINARY_VOICES, 'default_voice': speech.DEFAULT_VOICE, 'styles': speech.STYLES, 'engine': speech.engine_label(), 'library': plex_delivery.status()['library'], 'capabilities': {'expressive_style': False,'chapter_repair':True,'contextual_pauses':bool(CONFIG.get('contextual_pauses',False)),'auditions':True,'context_pronunciation':True,'context_languages':['en-us'],'hosted_checks_available':jev_client.available(), 'supported_formats': list(catalogue.SUPPORTED)}}
 
 
 @app.get('/api/auditions')
@@ -451,7 +451,7 @@ def convert(payload: BookRequest):
             b={**b,'title':b['title']+' — '+ex['chapters'][payload.chapter]['title']}
         options=annotations.attach(options,b,payload.use_reviewed_pronunciations)
         import context_pauses
-        options=context_pauses.attach(options,payload.contextual_pauses and CONFIG.get('contextual_pauses',False))
+        options=context_pauses.attach(options,payload.contextual_pauses and CONFIG.get('contextual_pauses',False),mode='batched')
         key = speech.cache_key(payload.book_id, options, options['source_sha256'])
         result = store.create_job('book', b, options, key)
     except ValueError as exc:

@@ -10,7 +10,16 @@ from reading_plan import digest
 from settings import CONFIG
 import store
 
-MODEL = 'typesafe/jev-1.13'
+PRONUNCIATION_MODEL = 'perplexity/pplx-decider-v1.2'
+PAUSE_MODEL = 'perplexity/pplx-decider-flash-v1.2'
+MODEL = PRONUNCIATION_MODEL
+ALLOWED_MODELS = (
+    PRONUNCIATION_MODEL,
+    PAUSE_MODEL,
+    'liquid/d1.2',
+    'typesafe/jev-1.14',
+    'typesafe/jev-1.13',
+)
 RESERVE = .01
 TOTAL_LIMIT = 1.0
 OWNER_LIMIT = .25
@@ -56,11 +65,14 @@ def transport(payload):
         return json.load(response)
 
 
-def decide(payload, owner, choices, send=None, additional_choices=None):
+def decide(payload, owner, choices, send=None, additional_choices=None, model=None):
+    selected_model = model or MODEL
+    if selected_model not in ALLOWED_MODELS:
+        raise Unavailable('Unsupported decision model.')
     encoded=json.dumps(payload,ensure_ascii=False).encode()
     if len(encoded)>24000:
         raise Unavailable('This passage is too large for a pronunciation check.')
-    key=digest({'schema':1,'model':MODEL,'payload':payload})
+    key=digest({'schema':1,'model':selected_model,'payload':payload})
     now=time.time()
     with store.db() as con:
         con.execute('BEGIN IMMEDIATE')
@@ -88,22 +100,23 @@ def decide(payload, owner, choices, send=None, additional_choices=None):
         con.execute('INSERT INTO jev_calls VALUES (?,?,?,NULL,0,?,?,?)',(key,owner,'sending',RESERVE,now,now))
     known_cost=None;started=time.monotonic()
     try:
-        data=(send or transport)(payload)
+        wire_payload = payload if send is not None else {'model': selected_model, **payload}
+        data=(send or transport)(wire_payload)
         usage=data['usage'];cost=usage['cost'];tokens=usage['input_tokens']
         if type(cost) not in (int,float) or not math.isfinite(cost) or cost<0:
             raise ValueError('Invalid billing')
         known_cost=float(cost)
         if type(tokens) is not int or tokens<0 or known_cost>RESERVE:
             raise ValueError('Unexpected usage')
-        model=data['model']
-        if not isinstance(model,str) or not (model==MODEL or model.startswith(MODEL+'-')):
+        returned_model=data['model']
+        if not isinstance(returned_model,str) or not (returned_model==selected_model or returned_model.startswith(selected_model+'-')):
             raise ValueError('Unexpected decision model')
         answer=validate_answer(data['answers']['decision'],choices)
         additional={key:validate_answer(data['answers'][key],allowed) for key,allowed in (additional_choices or {}).items()}
         unique=data['answers']['unique']['noul']
         if type(unique) not in (int,float) or not math.isfinite(unique) or not 0<=unique<=1:
             raise ValueError('Invalid uniqueness probability')
-        result={'answer':answer,'unique_probability':unique,'model':model,'cost':known_cost,'input_tokens':tokens,
+        result={'answer':answer,'unique_probability':unique,'model':returned_model,'cost':known_cost,'input_tokens':tokens,
                 'seconds':time.monotonic()-started}
         if additional_choices:result['additional_answers']=additional
         with store.db() as con:

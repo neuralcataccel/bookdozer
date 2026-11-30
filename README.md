@@ -6,15 +6,14 @@ Booksmith is an early Windows-first application for turning DRM-free ebooks into
 
 ## What it does
 
-- Read-only Calibre search; EPUB/TXT extraction, plus MOBI/AZW3 through a configured Calibre container.
-- Local Kokoro narration on CPU, with an optional pinned native CUDA service. New jobs snapshot their renderer; an interrupted GPU edition waits for its original renderer.
-- Saved reading profiles and book/series pronunciation dictionaries. Optional Jev suggestions for individual ambiguous word occurrences require approval.
-- **Two-level contextual pauses:** Jev proposes sentence-level boundaries, then reviews boundaries in complete paragraph context, comparing timing variants using surrounding text, measured silence and safe edit locations. It can keep, remove or introduce beats. The final plan inserts only the necessary silence once.
-- A durable SQLite queue with restart recovery, immutable source/profile records and retained renderer/annotation provenance.
-- Numbered, tagged chapter MP3s, cover art, checksummed staging and Plex API import verification. Plex databases are never modified directly.
-- Optional local Whisper completeness screening and chapter repair with a listening approval gate. Sampled recognition is a screening tool, not a guarantee of perfect narration.
+- **Qwen3-TTS 1.7B Mature American Baritone Colab GPU pipeline (`$0` API fees, Apache 2.0):** Design bespoke narrator voices with `Qwen3-TTS-12Hz-1.7B-VoiceDesign` (`Booksmith_Qwen3_Baritone_Audition.ipynb`), pin golden 10-second reference anchors by SHA-256, and synthesize full-length novels with `Qwen3-TTS-12Hz-1.7B-Base` (`create_voice_clone_prompt` + length-bucketed batched `generate_voice_clone` on Colab L4/A100/H100). Includes per-segment truncation/silence/runaway-loop sanity checks with automatic sentence-splitting retry and disconnect-safe chapter checkpointing (`COLAB_BATCH_GUIDE.md`).
+- **Read-only Calibre search, deduplication & genre-consistent voice casting:** EPUB/TXT extraction directly, plus MOBI/AZW3 through a configured Calibre container. `catalog_rank.py` deduplicates editions, runs audio-suitability preflight, and assigns consistent genre-matched baritone narrators across multi-book series (`voice_casting.py`).
+- **Local Kokoro narration (CPU & optional CUDA):** Retained for fast local conversions, previews, and existing editions. New jobs snapshot their renderer; an interrupted GPU edition waits for its original renderer.
+- **Saved reading profiles, dictionaries & batched contextual pauses (`schema: 5`):** Book/series pronunciation dictionaries plus optional hosted decision-model pronunciation and paragraph-batched contextual timing (compatible with Perplexity decision models and TypeSafe Jev) plus `$0` deterministic rule pauses (`rule_pauses.py`).
+- **Dual Plex + Audiobookshelf packaging:** Clean-title folders, numbered ID3-tagged MP3s, cover art, Audiobookshelf `metadata.json`, optional chaptered `.m4b` (`abs_metadata.py`), checksummed staging, and Plex API import verification. Plex databases are never modified directly.
+- **Whisper completeness screening & chapter repair:** Sampled `faster-whisper` QA (including PyAV-free ffmpeg decode and CPU fallback) plus single-chapter repair with a listening approval gate.
 
-The tight timing profile uses total-gap targets around 150 ms for clause separation, 300 ms for conversational beats, 650 ms for reflection and 1.1 seconds for a scene reset. It preserves naturally longer pauses. Models annotate source boundaries; they never rewrite the book. Single-narrator speech is implemented; character casting and general acting/style prompts remain future work.
+The tight timing profile uses total-gap targets around 150 ms for clause separation, 300 ms for conversational beats, 650 ms for reflection and 1.1 seconds for a scene reset. It preserves naturally longer pauses. Models annotate source boundaries; they never rewrite the book. Single-narrator speech is implemented; multi-character casting remains future work.
 
 ## Start locally
 

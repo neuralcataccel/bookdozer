@@ -30,23 +30,57 @@ def sync(force=False):
         try:
             # Read the source in one consistent transaction. Never change Calibre.
             src.execute('BEGIN')
-            rows = [dict(r) for r in src.execute('''SELECT b.id,b.title,b.path,b.has_cover,b.timestamp AS added,b.series_index,
+            custom_cols = {}
+            try:
+                for cc in src.execute('SELECT id, label FROM custom_columns'):
+                    custom_cols[str(cc['label']).lower()] = int(cc['id'])
+            except sqlite3.OperationalError:
+                pass
+            rows = [dict(r) for r in src.execute('''SELECT b.id,b.title,b.author_sort,b.path,b.has_cover,b.timestamp AS added,b.pubdate,b.series_index,
                 COALESCE((SELECT group_concat(a.name, ' & ') FROM books_authors_link l JOIN authors a ON a.id=l.author WHERE l.book=b.id),'Unknown') AS author,
                 (SELECT s.name FROM books_series_link l JOIN series s ON s.id=l.series WHERE l.book=b.id LIMIT 1) AS series,
                 (SELECT group_concat(g.lang_code, ',') FROM books_languages_link l JOIN languages g ON g.id=l.lang_code WHERE l.book=b.id) AS language,
-                (SELECT text FROM comments c WHERE c.book=b.id LIMIT 1) AS description
+                (SELECT text FROM comments c WHERE c.book=b.id LIMIT 1) AS description,
+                (SELECT r.rating FROM books_ratings_link l JOIN ratings r ON r.id=l.rating WHERE l.book=b.id LIMIT 1) AS rating,
+                (SELECT p.name FROM books_publishers_link l JOIN publishers p ON p.id=l.publisher WHERE l.book=b.id LIMIT 1) AS publisher
                 FROM books b''')]
             formats = {}
             for f in src.execute('SELECT book,format,name,uncompressed_size FROM data'):
                 formats.setdefault(f['book'], []).append(dict(f))
+            tags_by_book = {}
+            try:
+                for t in src.execute('SELECT l.book, t.name FROM books_tags_link l JOIN tags t ON t.id=l.tag'):
+                    tags_by_book.setdefault(t['book'], []).append(t['name'])
+            except sqlite3.OperationalError:
+                pass
+            ids_by_book = {}
+            try:
+                for ident in src.execute('SELECT book, type, val FROM identifiers'):
+                    ids_by_book.setdefault(ident['book'], {})[ident['type']] = ident['val']
+            except sqlite3.OperationalError:
+                pass
+            want_to_read, priority_list = {}, {}
+            for label, bucket in (('want_to_read', want_to_read), ('priority_list', priority_list)):
+                cid = custom_cols.get(label)
+                if cid:
+                    try:
+                        for cval in src.execute(f'SELECT l.book, v.value FROM books_custom_column_{cid}_link l JOIN custom_column_{cid} v ON v.id=l.value'):
+                            bucket[cval['book']] = cval['value']
+                    except sqlite3.OperationalError:
+                        pass
         finally:
             src.close()
         with store.db() as con:
             con.execute('DELETE FROM books')
             con.execute('DELETE FROM book_search')
-            con.executemany('''INSERT INTO books(id,title,author,series,series_index,path,formats,language,has_cover,added,description)
-                VALUES (:id,:title,:author,:series,:series_index,:path,:formats,:language,:has_cover,:added,:description)''',
-                ({**r, 'formats': json.dumps(formats.get(r['id'], []))} for r in rows))
+            con.executemany('''INSERT INTO books(id,title,author,author_sort,series,series_index,path,formats,language,has_cover,added,pubdate,description,rating,tags,publisher,identifiers,want_to_read,priority_list)
+                VALUES (:id,:title,:author,:author_sort,:series,:series_index,:path,:formats,:language,:has_cover,:added,:pubdate,:description,:rating,:tags,:publisher,:identifiers,:want_to_read,:priority_list)''',
+                ({**r,
+                  'formats': json.dumps(formats.get(r['id'], [])),
+                  'tags': json.dumps(tags_by_book.get(r['id'], []), ensure_ascii=False),
+                  'identifiers': json.dumps(ids_by_book.get(r['id'], {}), ensure_ascii=False),
+                  'want_to_read': want_to_read.get(r['id']),
+                  'priority_list': priority_list.get(r['id'])} for r in rows))
             con.executemany('INSERT INTO book_search(rowid,title,author,series) VALUES (?,?,?,?)',
                             ((r['id'], r['title'], r['author'], r['series'] or '') for r in rows))
             con.execute("INSERT OR REPLACE INTO meta VALUES ('catalog_stamp',?)", (stamp,))
@@ -60,6 +94,12 @@ def serialize(row, detail=False):
     b['formats'] = list(dict.fromkeys(f['format'] for f in records))
     b['supported'] = any(f in SUPPORTED for f in b['formats'])
     b['cover'] = f"/api/books/{b['id']}/cover" if b['has_cover'] else None
+    for json_field, default in (('tags', []), ('identifiers', {})):
+        if json_field in b and isinstance(b[json_field], str):
+            try:
+                b[json_field] = json.loads(b[json_field])
+            except ValueError:
+                b[json_field] = default
     b.pop('path', None)
     if detail:
         b['description'] = BeautifulSoup(b.get('description') or '', 'lxml').get_text(' ', strip=True)

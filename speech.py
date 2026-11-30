@@ -12,22 +12,29 @@ from settings import CONFIG, MODELS
 from extract import EXTRACTOR_VERSION
 from speech_engines import NATIVE_RUNTIME, native_descriptor
 
-DEFAULT_VOICE = 'am_eric'
+DEFAULT_VOICE = 'am_michael'
+APPROVED_ORDINARY_VOICES = ('am_michael', 'am_echo', 'am_onyx', 'am_liam')
 
 VOICES = [
     {'id': 'af_heart', 'name': 'Heart', 'description': 'American · feminine · warm', 'lang': 'en-us'},
     {'id': 'af_bella', 'name': 'Bella', 'description': 'American · feminine · bright', 'lang': 'en-us'},
     {'id': 'af_sarah', 'name': 'Sarah', 'description': 'American · feminine · clear', 'lang': 'en-us'},
     {'id': 'af_nicole', 'name': 'Nicole', 'description': 'American · feminine · soft', 'lang': 'en-us'},
-    {'id': 'am_michael', 'name': 'Michael', 'description': 'American · masculine', 'lang': 'en-us'},
-    {'id': 'am_fenrir', 'name': 'Fenrir', 'description': 'American · masculine', 'lang': 'en-us'},
-    {'id': 'am_eric', 'name': 'Eric', 'description': 'American · masculine', 'lang': 'en-us'},
+    {'id': 'am_eric', 'name': 'Eric', 'description': 'American · masculine · steady', 'lang': 'en-us'},
+    {'id': 'am_michael', 'name': 'Michael', 'description': 'American · masculine · grounded', 'lang': 'en-us'},
+    {'id': 'am_fenrir', 'name': 'Fenrir', 'description': 'American · masculine · dramatic', 'lang': 'en-us'},
+    {'id': 'am_onyx', 'name': 'Onyx', 'description': 'American · masculine · deep', 'lang': 'en-us'},
+    {'id': 'am_adam', 'name': 'Adam', 'description': 'American · masculine · commanding', 'lang': 'en-us'},
+    {'id': 'am_liam', 'name': 'Liam', 'description': 'American · masculine · articulate', 'lang': 'en-us'},
+    {'id': 'am_echo', 'name': 'Echo', 'description': 'American · masculine · crisp', 'lang': 'en-us'},
+    {'id': 'am_puck', 'name': 'Puck', 'description': 'American · masculine · lively', 'lang': 'en-us'},
     {'id': 'bf_emma', 'name': 'Emma', 'description': 'British · feminine · classic', 'lang': 'en-gb'},
     {'id': 'bf_isabella', 'name': 'Isabella', 'description': 'British · feminine', 'lang': 'en-gb'},
     {'id': 'bm_george', 'name': 'George', 'description': 'British · masculine', 'lang': 'en-gb'},
     {'id': 'bm_daniel', 'name': 'Daniel', 'description': 'British · masculine', 'lang': 'en-gb'},
     {'id': 'bm_lewis', 'name': 'Lewis', 'description': 'British · masculine', 'lang': 'en-gb'},
 ]
+ORDINARY_VOICES = [next(v for v in VOICES if v['id'] == vid) for vid in APPROVED_ORDINARY_VOICES]
 STYLES = [
     {'id': 'natural', 'name': 'Natural', 'description': 'An even pace with standard pauses.', 'speed': 1.0, 'pause': 0.22},
     {'id': 'unhurried', 'name': 'Unhurried', 'description': 'A little slower, with room between passages.', 'speed': 0.90, 'pause': 0.42},

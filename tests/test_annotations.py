@@ -34,7 +34,7 @@ def library(tmp_path,monkeypatch):
 
 def response(payload):
     choices=payload['questions']['decision']['criteria'];first=next(iter(choices))
-    return {'model':'typesafe/jev-1.13-test','usage':{'cost':.00001,'input_tokens':200},'answers':{
+    return {'model':jev_client.MODEL+'-test','usage':{'cost':.00001,'input_tokens':200},'answers':{
         'decision':{'choice':first,'confidence':.9,'probabilities':{k:1 if k==first else 0 for k in choices}},
         'unique':{'noul':.91}}}
 

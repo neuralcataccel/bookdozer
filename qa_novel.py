@@ -126,9 +126,23 @@ def verify_final(job, manifest, output):
     ordering = [t.index for t in tracks] == list(range(1, len(manifest['tracks']) + 1))
     titles = [t.title for t in tracks] == [t['title'] for t in manifest['tracks']]
     durations, tags_ok = [], True
-    for track in manifest['tracks']:
+    render_chapters = manifest.get('render_index', {}).get('chapters') or []
+    track_duration_diffs = []
+    per_track_duration_ok = True
+    for idx, track in enumerate(manifest['tracks']):
         audio = mutagen.File(output / track['file'], easy=True)
-        durations.append(audio.info.length)
+        encoded = float(audio.info.length)
+        durations.append(encoded)
+        if idx < len(render_chapters):
+            expected = sum(float(c.get('duration', 0.0)) for c in render_chapters[idx].get('chunks', []))
+            if expected > 0:
+                diff = round(abs(encoded - expected), 3)
+                limit = max(0.25, 0.002 * expected)
+                track_duration_diffs.append({'track': track['number'], 'expected': round(expected, 3),
+                                             'encoded': round(encoded, 3), 'diff': diff, 'limit': round(limit, 3),
+                                             'passed': diff <= limit})
+                if diff > limit:
+                    per_track_duration_ok = False
         tags_ok = tags_ok and audio.get('title') == [track['title']] and audio.get('album') == [manifest['album_title']]
         tags_ok = tags_ok and audio.get('tracknumber') == [f"{track['number']}/{len(manifest['tracks'])}"]
     served = []
@@ -155,9 +169,19 @@ def verify_final(job, manifest, output):
                        'range_header_valid': response.headers.get('Content-Range', '').startswith(f'bytes {start}-')})
     preferences = server.query(f"/library/sections/{CONFIG['plex_section']}/prefs")
     offsets = next((setting.get('value') for setting in preferences if setting.get('id') == 'enableTrackOffsets'), None)
+    aggregate_diff = round(abs(sum(durations) - manifest['audio_seconds']), 3)
+    # LAME MP3 encoder delay/padding adds ~48-60ms per track; scale aggregate bound with track count
+    # while still enforcing a tight per-track bound whenever render_index chapter timings exist.
+    aggregate_limit = round(max(2.0, 0.08 * len(manifest['tracks'])), 3)
+    max_track_diff = max((d['diff'] for d in track_duration_diffs), default=None)
+    duration_check_passed = (aggregate_diff <= aggregate_limit) and per_track_duration_ok
     return {'plex_track_order_correct': ordering, 'plex_track_titles_correct': titles,
             'embedded_tags_correct': bool(tags_ok), 'encoded_duration_seconds': sum(durations),
-            'duration_difference_seconds': round(abs(sum(durations) - manifest['audio_seconds']), 3),
+            'duration_difference_seconds': aggregate_diff,
+            'duration_difference_limit_seconds': aggregate_limit,
+            'max_track_duration_diff_seconds': max_track_diff,
+            'per_track_duration_ok': per_track_duration_ok,
+            'duration_check_passed': duration_check_passed,
             'plex_track_offsets_enabled': offsets in {'true', '1'}, 'range_delivery': served,
             'range_delivery_passed': bool(served) and all(x['status'] == 206 and x['bytes_match'] and x['range_header_valid'] for x in served)}
 
@@ -324,7 +348,8 @@ def audit(jid, asr_python, timeout_hours, max_samples=None):
                                       'embedded_tags_correct','plex_track_offsets_enabled','range_delivery_passed']
     integrity = all(report[key] for key in required)
     if not plan:integrity=integrity and report['all_chunks_identical_to_legacy_in_order']
-    integrity = integrity and (pending_review or report['duration_difference_seconds'] < 2) and len(asr) == len(samples)
+    duration_ok = report.get('duration_check_passed', report.get('duration_difference_seconds', 999) < 2)
+    integrity = integrity and (pending_review or duration_ok) and len(asr) == len(samples)
     report.update(state=('ready_for_listening' if pending_review else 'complete') if integrity else 'needs_attention', finished=time.time(), samples_transcribed=len(asr),
                   reference_words=sum(x['reference_words'] for x in asr), asr_words=sum(x['asr_words'] for x in asr),
                   mean_sequence_similarity=round(sum(x['sequence_similarity'] for x in asr) / max(1, len(asr)), 4),
