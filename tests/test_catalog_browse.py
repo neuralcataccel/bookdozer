@@ -277,3 +277,76 @@ def test_new_acquisitions_visible_and_future_pubdate_demoted(tmp_path, monkeypat
     # Tag picker immediately surfaces tags on newly acquired books
     titems = catalogue.tag_suggestions(query='tech leader', dedupe=True)['items']
     assert any(x['tag'] == 'tech leader books' and x['count'] == 1 for x in titems)
+
+
+def test_goodreads_primary_audible_fallback_and_thin_upgrade(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'gr_enrich.sqlite')
+    monkeypatch.setattr(store, 'prepare_dirs', lambda: None)
+    store.init()
+    with store.db() as con:
+        con.executemany(
+            'INSERT INTO books(id,title,author,path,formats,identifiers,rating,want_to_read,supported) VALUES (?,?,?,?,?,?,?,?,?)',
+            [
+                (20, 'Staff Engineer', 'Will Larson', 'p20', '[]', '{}', 0, 10, 1),
+                (21, 'Iron Gold', 'Pierce Brown', 'p21', '[]', json.dumps({'isbn': '9780425285916'}), 0, 10, 1),
+                (22, 'Audio Only Gem', 'Jane Doe', 'p22', '[]', '{}', 0, 10, 1),
+            ],
+        )
+        # Seed a thin Open Library rating on book 21 with pages_median=624 that should be upgraded
+        con.execute(
+            "INSERT INTO book_ratings(book_id,source,rating_avg,rating_count,pages_median,work_key,fetched_at) VALUES (21,'openlibrary',4.5,12,624,'/works/OL1W',1.0)"
+        )
+
+    def fake_fetch(url):
+        if 'goodreads.com' in url:
+            if 'Staff+Engineer' in url:
+                return [
+                    {'title': 'SUMMARY OF STAFF ENGINEER BY WILL LARSON', 'author': {'name': 'Eddie Freeman'}, 'avgRating': '4.9', 'ratingsCount': 50000, 'bookId': 'bad'},
+                    {'title': 'Staff Engineer: Leadership beyond the management track', 'author': {'name': 'Will Larson'}, 'avgRating': '4.19', 'ratingsCount': 11840, 'bookId': '56481725'},
+                ]
+            if '9780425285916' in url:
+                return [
+                    {'title': 'Iron Gold (Red Rising Saga, #4)', 'author': {'name': 'Pierce Brown'}, 'avgRating': '4.21', 'ratingsCount': 253597, 'bookId': '255632359'},
+                ]
+            return []
+        if 'api.audible.com' in url:
+            if 'Audio+Only+Gem' in url:
+                return {
+                    'products': [
+                        {
+                            'asin': 'B0999TEST',
+                            'title': 'Audio Only Gem',
+                            'authors': [{'name': 'Jane Doe'}],
+                            'rating': {'overall_distribution': {'display_average_rating': 4.7, 'num_ratings': 4210}},
+                        }
+                    ]
+                }
+            return {'products': []}
+        return {'docs': []}
+
+    summary = ratings_enrich.enrich_priority_books(limit=10, delay_seconds=0, fetch_json=fake_fetch)
+    assert summary['processed'] == 3
+    assert summary['matched_ratings'] == 3
+
+    with store.db() as con:
+        rows = {r['book_id']: dict(r) for r in con.execute('SELECT * FROM book_ratings').fetchall()}
+
+    # Book 20 rejected the Summary knockoff and matched Will Larson on Goodreads
+    assert rows[20]['source'] == 'goodreads'
+    assert rows[20]['rating_avg'] == 4.19
+    assert rows[20]['rating_count'] == 11840
+    assert rows[20]['upgraded_at'] is not None
+
+    # Book 21 upgraded from thin Open Library (12) to Goodreads (253,597) while preserving pages_median=624
+    assert rows[21]['source'] == 'goodreads'
+    assert rows[21]['rating_avg'] == 4.21
+    assert rows[21]['rating_count'] == 253597
+    assert rows[21]['pages_median'] == 624
+
+    # Book 22 fell back cleanly to Audible (Amazon)
+    assert rows[22]['source'] == 'audible'
+    assert rows[22]['rating_avg'] == 4.7
+    assert rows[22]['rating_count'] == 4210
+
+    # Re-selecting candidates skips already-upgraded books
+    assert ratings_enrich._select_candidates(limit=10) == []

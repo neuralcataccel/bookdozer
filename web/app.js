@@ -48,11 +48,13 @@ function statusPillsHTML(b, skipWant=false){
   if(!list.length)return '';
   return `<div class="cover-badges-top">${list.map(s=>`<span class="status-pill ${statusClass(s)}">${escapeHTML(s)}</span>`).join('')}</div>`;
 }
+const RATING_SOURCES = {goodreads:'Goodreads',audible:'Audible',openlibrary:'Open Library',google:'Google Books',calibre:'Calibre'};
+function ratingSourceLabel(src){return RATING_SOURCES[String(src||'').toLowerCase()]||'Community';}
 function cardRatingRowHTML(b){
   if(!b.display_rating)return '';
   const score=Number(b.display_rating).toFixed(1);
   const isCal=b.rating_source==='calibre';
-  const srcName=b.rating_source==='openlibrary'?'Open Library':b.rating_source==='google'?'Google Books':'Calibre';
+  const srcName=ratingSourceLabel(b.rating_source);
   const title=isCal?`${score}★ (Calibre rating)`:`${score}★ from ${fmt(b.rating_count)} ${srcName} ratings`;
   const suffix=b.rating_count>0?`<span class="rating-cnt">(${fmtCompact(b.rating_count)})</span>`:(isCal?'<span class="rating-cnt">(Calibre)</span>':'');
   return `<div class="card-rating-row${isCal?' calibre':''}" title="${escapeHTML(title)}">${starBarHTML(b.display_rating)}<span class="rating-score">${score}</span>${suffix}</div>`;
@@ -61,7 +63,7 @@ function detailRatingHTML(b){
   if(!b.display_rating)return '';
   const score=Number(b.display_rating).toFixed(1);
   const isCal=b.rating_source==='calibre';
-  const srcName=b.rating_source==='openlibrary'?'Open Library':b.rating_source==='google'?'Google Books':'Calibre';
+  const srcName=ratingSourceLabel(b.rating_source);
   const extra=b.rating_count>0?` <span class="rsrc">(${fmt(b.rating_count)} ratings · ${srcName})</span>`:` <span class="rsrc">· ${srcName}</span>`;
   return `<span class="detail-rating${isCal?' calibre':''}" title="${escapeHTML(score+'★ · '+srcName)}">${starBarHTML(b.display_rating)}<span class="rating-score">${score}</span>${extra}</span>`;
 }
@@ -308,7 +310,7 @@ $('enrich-ratings-btn')?.addEventListener('click',async()=>{
   const btn=$('enrich-ratings-btn');btn.disabled=true;btn.textContent='★ Starting…';
   try{
     await api('/api/catalogue/enrich-ratings?limit=600',{method:'POST',body:'{}'});
-    toast('Fetching community ratings & page counts from Open Library in the background…');
+    toast('Fetching high-liquidity ratings from Goodreads & Audible (plus Open Library page counts) in the background…');
     const iv=setInterval(async()=>{await loadFacets();if(!state.facets?.enrich?.running){clearInterval(iv);loadBooks();}},3000);
   }catch(e){toast(e.message,true);btn.disabled=false;}
 });

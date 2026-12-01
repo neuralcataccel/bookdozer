@@ -96,11 +96,20 @@ def half_star_rating(avg):
     return max(0.5, min(5.0, int(clamped * 2.0 + 0.5) / 2.0))
 
 
+_SOURCE_LABELS = {
+    'goodreads': 'Goodreads',
+    'audible': 'Audible',
+    'openlibrary': 'Open Library',
+    'google': 'Google Books',
+}
+
+
 def format_rating_line(rating_avg, rating_count=0, rating_source='openlibrary'):
     if rating_avg is None or float(rating_avg) <= 0:
         return ''
     rv = round(min(5.0, float(rating_avg)), 2)
-    src = 'Open Library' if (rating_source or 'openlibrary') == 'openlibrary' else str(rating_source)
+    raw_src = (rating_source or 'openlibrary').lower()
+    src = _SOURCE_LABELS.get(raw_src, str(rating_source))
     cnt = int(rating_count or 0)
     cnt_part = f' ({cnt:,} ratings · {src})' if cnt > 0 else f' ({src})'
     return f'Community rating: {rv:.2f}★{cnt_part}'

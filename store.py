@@ -154,6 +154,7 @@ def init():
         for col, ddl in [
             ('calibre_synced_rating', 'REAL'),
             ('calibre_synced_at', 'REAL'),
+            ('upgraded_at', 'REAL'),
         ]:
             if col not in br_cols:
                 con.execute(f'ALTER TABLE book_ratings ADD COLUMN {col} {ddl}')

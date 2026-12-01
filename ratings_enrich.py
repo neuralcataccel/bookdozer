@@ -1,7 +1,8 @@
-"""Polite, resumable community-ratings enricher for Booksmith (Open Library + Google Books).
+"""Polite, resumable community-ratings enricher for Booksmith.
 
-Caches ratings_average, ratings_count, and pages_median inside Booksmith's own
-SQLite `book_ratings` table in priority order (Tier 0 -> Tier 1 -> Tier 2 -> Tier 3).
+Uses Goodreads (primary) and Audible / Amazon catalog API (fallback) for
+high-liquidity community ratings, while keeping Open Library for median page
+counts (listen-length estimates) and secondary fallback.
 Never writes to Calibre's database or source ebooks.
 """
 import argparse
@@ -18,6 +19,8 @@ import store
 
 OL_SEARCH_URL = 'https://openlibrary.org/search.json'
 GB_VOLUME_URL = 'https://www.googleapis.com/books/v1/volumes'
+GR_AUTOCOMPLETE_URL = 'https://www.goodreads.com/book/auto_complete'
+AUDIBLE_SEARCH_URL = 'https://api.audible.com/1.0/catalog/products'
 USER_AGENT = 'Booksmith/1.0 (self-hosted local audiobook library catalog)'
 
 _BG_LOCK = threading.Lock()
@@ -147,8 +150,186 @@ def fetch_google_book(google_id=None, isbn=None, fetch_json=None):
     }
 
 
+_KNOCKOFF_PHRASES = (
+    'summary of', 'book summary', 'study guide', 'reading guide', 'workbook for',
+    'workbook:', 'trivia', 'analysis of', 'box set', 'boxed set', 'complete series',
+    'omnibus', 'summary & analysis', 'summary and analysis',
+)
+
+
 def _title_tokens(s):
-    return {w for w in re.findall(r'[a-z0-9]+', (s or '').lower()) if len(w) >= 3 and w not in ('the', 'and', 'for', 'with', 'from')}
+    return {w for w in re.findall(r'[a-z0-9]+', (s or '').lower()) if len(w) >= 3 and w not in ('the', 'and', 'for', 'with', 'from', 'that', 'this')}
+
+
+def _clean_search_title(title):
+    t = re.sub(r'\s*[\(\[].*?[\)\]]\s*', ' ', str(title or '')).strip()
+    t = re.split(r'\s*[:\u2014\u2013]\s*', t, maxsplit=1)[0].strip()
+    return re.sub(r'\s+', ' ', t)[:90]
+
+
+def _author_surname(author):
+    first = re.split(r'[;&|]', str(author or ''))[0].strip()
+    if not first or first.lower() in ('unknown', 'various', 'anonymous'):
+        return ''
+    if ',' in first:
+        part = first.split(',', 1)[0].strip()
+    else:
+        tokens = [w for w in re.findall(r"[A-Za-z0-9'-]+", first) if w.lower() not in ('jr', 'sr', 'ii', 'iii', 'phd', 'md', 'dr')]
+        part = tokens[-1] if tokens else ''
+    return re.sub(r'[^a-z0-9]', '', part.lower())
+
+
+def _is_knockoff_title(cand_title, target_title):
+    clow = str(cand_title or '').lower()
+    tlow = str(target_title or '').lower()
+    for phrase in _KNOCKOFF_PHRASES:
+        if phrase in clow and phrase not in tlow:
+            return True
+    return False
+
+
+def _matches_book(cand_title, cand_author, target_title, target_author, isbn_lookup=False):
+    if _is_knockoff_title(cand_title, target_title):
+        return False
+    if isbn_lookup:
+        return True
+    short_target = _clean_search_title(target_title) or str(target_title or '')
+    short_cand = _clean_search_title(cand_title) or str(cand_title or '')
+    wt = _title_tokens(short_target)
+    ct = _title_tokens(short_cand)
+    if wt and ct:
+        overlap = len(wt & ct)
+        needed = 1 if len(wt) <= 2 else max(2, (len(wt) + 1) // 2)
+        if overlap < min(needed, len(wt)):
+            return False
+    else:
+        nt = re.sub(r'[^a-z0-9]', '', short_target.lower())
+        nc = re.sub(r'[^a-z0-9]', '', short_cand.lower())
+        if nt and nc and nt not in nc and nc not in nt:
+            return False
+    surname = _author_surname(target_author)
+    if len(surname) >= 3:
+        cand_auth_norm = re.sub(r'[^a-z0-9]', '', str(cand_author or '').lower())
+        if cand_auth_norm and surname not in cand_auth_norm:
+            return False
+    return True
+
+
+def fetch_goodreads_book(isbn=None, title='', author='', fetch_json=None):
+    """High-liquidity primary rating lookup via Goodreads public JSON auto_complete."""
+    getter = fetch_json or _http_get_json
+    queries = []
+    clean_i = clean_isbn(isbn)
+    if clean_i:
+        queries.append((clean_i, True))
+    short_title = _clean_search_title(title)
+    surname = _author_surname(author)
+    if short_title:
+        if surname:
+            queries.append((f'{short_title} {surname}', False))
+        queries.append((short_title, False))
+
+    for q, is_isbn in queries:
+        url = GR_AUTOCOMPLETE_URL + '?' + urllib.parse.urlencode({'format': 'json', 'q': q})
+        try:
+            data = getter(url)
+        except Exception:
+            continue
+        if not isinstance(data, list) or not data:
+            continue
+        best = None
+        best_cnt = 0
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            cand_title = item.get('title') or item.get('bookTitleBare') or ''
+            cand_author = (item.get('author') or {}).get('name', '') if isinstance(item.get('author'), dict) else str(item.get('author') or '')
+            if not _matches_book(cand_title, cand_author, title, author, isbn_lookup=is_isbn):
+                continue
+            try:
+                avg = round(float(item.get('avgRating') or 0), 2)
+                cnt = int(item.get('ratingsCount') or 0)
+            except (TypeError, ValueError):
+                continue
+            if not (0.5 <= avg <= 5.0) or cnt <= 0:
+                continue
+            if cnt > best_cnt:
+                best_cnt = cnt
+                best = {
+                    'source': 'goodreads',
+                    'rating_avg': avg,
+                    'rating_count': cnt,
+                    'pages_median': None,
+                    'work_key': f"gr:{item.get('bookId')}" if item.get('bookId') else None,
+                }
+        if best:
+            return best
+    return None
+
+
+def fetch_audible_book(title='', author='', fetch_json=None):
+    """High-liquidity Amazon/Audible fallback via Audible's official public catalog API."""
+    short_title = _clean_search_title(title)
+    if not short_title:
+        return None
+    getter = fetch_json or _http_get_json
+    params = {
+        'title': short_title,
+        'response_groups': 'rating,product_attrs,contributors',
+        'num_results': 5,
+    }
+    first_auth = re.split(r'[;&|]', str(author or ''))[0].strip()
+    if first_auth and first_auth.lower() not in ('unknown', 'various'):
+        params['author'] = first_auth
+    url = AUDIBLE_SEARCH_URL + '?' + urllib.parse.urlencode(params)
+    try:
+        data = getter(url)
+    except Exception:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get('products'), list):
+        return None
+    best = None
+    best_cnt = 0
+    for prod in data.get('products') or []:
+        if not isinstance(prod, dict):
+            continue
+        cand_title = prod.get('title') or ''
+        authors = prod.get('authors') or []
+        cand_author = ' '.join(a.get('name', '') for a in authors if isinstance(a, dict))
+        if not _matches_book(cand_title, cand_author, title, author, isbn_lookup=False):
+            continue
+        overall = (prod.get('rating') or {}).get('overall_distribution') or {}
+        try:
+            avg = round(float(overall.get('display_average_rating') or overall.get('average_rating') or 0), 2)
+            cnt = int(overall.get('num_ratings') or 0)
+        except (TypeError, ValueError):
+            continue
+        if not (0.5 <= avg <= 5.0) or cnt <= 0:
+            continue
+        if cnt > best_cnt:
+            best_cnt = cnt
+            best = {
+                'source': 'audible',
+                'rating_avg': avg,
+                'rating_count': cnt,
+                'pages_median': None,
+                'work_key': f"audible:{prod.get('asin')}" if prod.get('asin') else None,
+            }
+    return best
+
+
+def resolve_high_liquidity_rating(isbn, title, author, ol_hit=None, fetch_json=None):
+    """Combine Goodreads (primary) + Audible (fallback) while preserving Open Library page counts."""
+    gr = fetch_goodreads_book(isbn=isbn, title=title, author=author, fetch_json=fetch_json)
+    chosen = gr
+    if chosen is None or (chosen.get('rating_count') or 0) < 25:
+        aud = fetch_audible_book(title=title, author=author, fetch_json=fetch_json)
+        if aud and (chosen is None or aud['rating_count'] > chosen['rating_count']):
+            chosen = aud
+    if chosen:
+        pages = ol_hit.get('pages_median') if ol_hit else None
+        return {**chosen, 'pages_median': pages}
+    return ol_hit
 
 
 def fetch_openlibrary_by_title(title, author='', fetch_json=None):
@@ -187,15 +368,25 @@ def fetch_openlibrary_by_title(title, author='', fetch_json=None):
     return best
 
 
-def _select_candidates(limit=500):
+def _select_candidates(limit=500, upgrade_thin=True):
     store.init()
+    need_sql = (
+        "(br.book_id IS NULL OR (br.upgraded_at IS NULL AND br.source NOT IN ('goodreads', 'audible')))"
+        if upgrade_thin else 'br.book_id IS NULL'
+    )
+    cols = (
+        'b.id, b.identifiers, b.title, b.author, '
+        'br.source AS existing_source, br.rating_avg AS existing_avg, '
+        'br.rating_count AS existing_count, br.pages_median AS existing_pages, '
+        'br.work_key AS existing_work_key'
+    )
     with store.db() as con:
-        # Always prioritize books already delivered to Plex/ABS so existing audiobooks get rated first.
-        delivered = con.execute('''
-            SELECT DISTINCT b.id, b.identifiers, b.title, b.author
+        # 1. Delivered Plex/ABS audiobooks first.
+        delivered = con.execute(f'''
+            SELECT DISTINCT {cols}
             FROM books b
             LEFT JOIN book_ratings br ON br.book_id = b.id
-            WHERE br.book_id IS NULL
+            WHERE {need_sql}
               AND (
                   EXISTS(SELECT 1 FROM jobs j WHERE j.book_id = b.id AND j.kind = 'book' AND j.status IN ('ready', 'awaiting_plex'))
                   OR EXISTS(SELECT 1 FROM batch_jobs bj WHERE bj.book_id = b.id AND bj.status IN ('ready', 'awaiting_plex'))
@@ -203,12 +394,12 @@ def _select_candidates(limit=500):
             ORDER BY b.id ASC
             LIMIT ?
         ''', (int(limit),)).fetchall()
-        # 2. Prioritize WantToRead / PriorityList basket + newest acquisitions so front-page shelves show ratings fast.
-        spotlight = con.execute('''
-            SELECT DISTINCT b.id, b.identifiers, b.title, b.author
+        # 2. WantToRead / PriorityList basket + Tech Leader Books.
+        spotlight = con.execute(f'''
+            SELECT DISTINCT {cols}
             FROM books b
             LEFT JOIN book_ratings br ON br.book_id = b.id
-            WHERE br.book_id IS NULL
+            WHERE {need_sql}
               AND (b.supported = 1 OR b.supported IS NULL)
               AND (
                   coalesce(b.want_to_read, 0) > 0
@@ -218,52 +409,79 @@ def _select_candidates(limit=500):
             ORDER BY coalesce(b.want_to_read, 0) DESC, b.added DESC, b.id DESC
             LIMIT ?
         ''', (int(limit),)).fetchall()
-        recent_new = con.execute('''
-            SELECT b.id, b.identifiers, b.title, b.author
+        # 3. Newest supported acquisitions so the default front page shows high-liquidity ratings.
+        recent_new = con.execute(f'''
+            SELECT {cols}
             FROM books b
             LEFT JOIN book_ratings br ON br.book_id = b.id
-            WHERE br.book_id IS NULL
+            WHERE {need_sql}
               AND (b.supported = 1 OR b.supported IS NULL)
             ORDER BY b.added DESC, b.id DESC
             LIMIT ?
         ''', (min(int(limit), 180),)).fetchall()
+        # 4. Existing thin Open Library / Google ratings ready to upgrade to Goodreads / Audible.
+        existing_thin = con.execute(f'''
+            SELECT {cols}
+            FROM books b
+            JOIN book_ratings br ON br.book_id = b.id
+            WHERE br.upgraded_at IS NULL
+              AND br.source NOT IN ('goodreads', 'audible', 'none')
+              AND br.rating_avg IS NOT NULL
+            ORDER BY br.rating_count ASC, b.id ASC
+            LIMIT ?
+        ''', (int(limit),)).fetchall() if upgrade_thin else []
+        # 5. Remaining priority catalog.
         has_cp = con.execute('SELECT count(*) FROM catalog_priority').fetchone()[0] > 0
         if has_cp:
-            rows = con.execute('''
-                SELECT b.id, b.identifiers, b.title, b.author
+            rows = con.execute(f'''
+                SELECT {cols}
                 FROM catalog_priority cp
                 JOIN books b ON b.id = cp.book_id
                 LEFT JOIN book_ratings br ON br.book_id = b.id
                 WHERE cp.status = 'eligible'
-                  AND br.book_id IS NULL
-                  AND b.identifiers IS NOT NULL AND b.identifiers != '' AND b.identifiers != '{}'
+                  AND {need_sql}
+                  AND b.identifiers IS NOT NULL AND b.identifiers != '' AND b.identifiers != '{{}}'
                 ORDER BY cp.tier ASC, cp.score DESC, b.id ASC
                 LIMIT ?
             ''', (int(limit),)).fetchall()
         else:
-            rows = con.execute('''
-                SELECT b.id, b.identifiers, b.title, b.author
+            rows = con.execute(f'''
+                SELECT {cols}
                 FROM books b
                 LEFT JOIN book_ratings br ON br.book_id = b.id
-                WHERE br.book_id IS NULL
-                  AND b.identifiers IS NOT NULL AND b.identifiers != '' AND b.identifiers != '{}'
+                WHERE {need_sql}
+                  AND b.identifiers IS NOT NULL AND b.identifiers != '' AND b.identifiers != '{{}}'
                 ORDER BY coalesce(b.rating, 0) DESC, b.id DESC
                 LIMIT ?
             ''', (int(limit),)).fetchall()
+
+    def _pack(r, spotlight_flag):
+        isbn, gid = extract_identifiers(r['identifiers'])
+        existing = None
+        if r['existing_source']:
+            existing = {
+                'source': r['existing_source'],
+                'rating_avg': r['existing_avg'],
+                'rating_count': int(r['existing_count'] or 0),
+                'pages_median': r['existing_pages'],
+                'work_key': r['existing_work_key'],
+            }
+        return {
+            'book_id': int(r['id']), 'isbn': isbn, 'google_id': gid,
+            'title': r['title'], 'author': r['author'],
+            'delivered': spotlight_flag, 'existing': existing,
+        }
+
     out = []
     seen = set()
-    for r in (*delivered, *spotlight, *recent_new):
+    for r in (*delivered, *spotlight, *recent_new, *existing_thin):
         if len(out) >= int(limit):
             break
         bid = int(r['id'])
         if bid in seen:
             continue
         seen.add(bid)
-        isbn, gid = extract_identifiers(r['identifiers'])
-        out.append({
-            'book_id': bid, 'isbn': isbn, 'google_id': gid,
-            'title': r['title'], 'author': r['author'], 'delivered': True,
-        })
+        out.append(_pack(r, True))
     for r in rows:
         if len(out) >= int(limit):
             break
@@ -273,10 +491,7 @@ def _select_candidates(limit=500):
         isbn, gid = extract_identifiers(r['identifiers'])
         if isbn or gid:
             seen.add(bid)
-            out.append({
-                'book_id': bid, 'isbn': isbn, 'google_id': gid,
-                'title': r['title'], 'author': r['author'], 'delivered': False,
-            })
+            out.append(_pack(r, False))
     return out
 
 
@@ -286,35 +501,45 @@ def _save_records(records):
     now = time.time()
     with store.db() as con:
         con.executemany(
-            '''INSERT INTO book_ratings(book_id, source, rating_avg, rating_count, pages_median, work_key, fetched_at)
-               VALUES (?,?,?,?,?,?,?)
+            '''INSERT INTO book_ratings(book_id, source, rating_avg, rating_count, pages_median, work_key, fetched_at, upgraded_at)
+               VALUES (?,?,?,?,?,?,?,?)
                ON CONFLICT(book_id) DO UPDATE SET
                    source=excluded.source,
                    rating_avg=excluded.rating_avg,
                    rating_count=excluded.rating_count,
-                   pages_median=excluded.pages_median,
+                   pages_median=COALESCE(excluded.pages_median, book_ratings.pages_median),
                    work_key=excluded.work_key,
-                   fetched_at=excluded.fetched_at''',
-            [(r['book_id'], r['source'], r['rating_avg'], r['rating_count'], r['pages_median'], r['work_key'], now)
+                   fetched_at=excluded.fetched_at,
+                   upgraded_at=excluded.upgraded_at''',
+            [(r['book_id'], r['source'], r['rating_avg'], r['rating_count'], r['pages_median'], r['work_key'], now, now)
              for r in records],
         )
 
 
-def enrich_priority_books(limit=300, batch_size=15, delay_seconds=0.30, google_fallback=False, fetch_json=None, progress_cb=None):
-    """Fetch and cache community ratings + page counts for up to `limit` uncached priority books."""
-    candidates = _select_candidates(limit=limit)
+def enrich_priority_books(limit=300, batch_size=15, delay_seconds=0.25, google_fallback=False, fetch_json=None, progress_cb=None, upgrade_thin=True):
+    """Fetch high-liquidity Goodreads/Audible ratings + Open Library page counts for up to `limit` books."""
+    candidates = _select_candidates(limit=limit, upgrade_thin=upgrade_thin)
     processed = 0
     matched_ratings = 0
     matched_pages = 0
     errors = 0
 
     with_isbn = [c for c in candidates if c['isbn']]
-    without_isbn = [c for c in candidates if not c['isbn'] and c['google_id']]
-    delivered_title_only = [c for c in candidates if not c['isbn'] and not c['google_id'] and c.get('delivered')]
+    without_isbn = [c for c in candidates if not c['isbn']]
 
-    for c in delivered_title_only:
+    for c in without_isbn:
         try:
-            hit = fetch_openlibrary_by_title(c.get('title'), c.get('author'), fetch_json=fetch_json)
+            existing = c.get('existing')
+            ol_hit = existing if (existing and existing.get('source') != 'none') else None
+            hit = resolve_high_liquidity_rating(None, c.get('title'), c.get('author'), ol_hit=ol_hit, fetch_json=fetch_json)
+            if (hit is None or hit.get('rating_avg') is None) and google_fallback and c['google_id']:
+                gb = fetch_google_book(google_id=c['google_id'], fetch_json=fetch_json)
+                if gb:
+                    hit = gb
+            if (hit is None or hit.get('rating_avg') is None) and c.get('delivered'):
+                thit = fetch_openlibrary_by_title(c.get('title'), c.get('author'), fetch_json=fetch_json)
+                if thit:
+                    hit = thit
             if hit:
                 _save_records([{**hit, 'book_id': c['book_id']}])
                 if hit.get('rating_avg') is not None:
@@ -327,23 +552,33 @@ def enrich_priority_books(limit=300, batch_size=15, delay_seconds=0.30, google_f
         except Exception:
             errors += 1
         processed += 1
+        if progress_cb:
+            progress_cb(processed, matched_ratings)
         if delay_seconds > 0:
             time.sleep(delay_seconds)
 
     for i in range(0, len(with_isbn), max(1, batch_size)):
         chunk = with_isbn[i:i + max(1, batch_size)]
-        try:
-            ol_map = fetch_openlibrary_batch([c['isbn'] for c in chunk], fetch_json=fetch_json)
-        except Exception as exc:
-            logging.warning('Open Library batch failed: %s', exc)
-            errors += 1
-            if delay_seconds > 0:
-                time.sleep(min(2.0, delay_seconds * 3))
-            continue
+        need_ol = [c for c in chunk if not (c.get('existing') and c['existing'].get('pages_median'))]
+        ol_map = {}
+        if need_ol:
+            try:
+                ol_map = fetch_openlibrary_batch([c['isbn'] for c in need_ol], fetch_json=fetch_json)
+            except Exception as exc:
+                logging.warning('Open Library batch failed: %s', exc)
+                errors += 1
 
         to_save = []
         for c in chunk:
-            hit = ol_map.get(c['isbn'])
+            existing = c.get('existing')
+            ol_hit = ol_map.get(c['isbn'])
+            if ol_hit is None and existing and existing.get('source') != 'none':
+                ol_hit = existing
+            elif ol_hit and existing and existing.get('pages_median') and not ol_hit.get('pages_median'):
+                ol_hit = {**ol_hit, 'pages_median': existing['pages_median']}
+
+            hit = resolve_high_liquidity_rating(c['isbn'], c.get('title'), c.get('author'), ol_hit=ol_hit, fetch_json=fetch_json)
+
             if (hit is None or hit.get('rating_avg') is None) and google_fallback and c['google_id']:
                 try:
                     gb = fetch_google_book(google_id=c['google_id'], fetch_json=fetch_json)
@@ -375,36 +610,12 @@ def enrich_priority_books(limit=300, batch_size=15, delay_seconds=0.30, google_f
                     'book_id': c['book_id'], 'source': 'none',
                     'rating_avg': None, 'rating_count': 0, 'pages_median': None, 'work_key': None,
                 })
+            if delay_seconds > 0:
+                time.sleep(min(0.20, delay_seconds))
         _save_records(to_save)
         processed += len(chunk)
         if progress_cb:
             progress_cb(processed, matched_ratings)
-        if delay_seconds > 0 and i + batch_size < len(with_isbn):
-            time.sleep(delay_seconds)
-
-    if google_fallback and without_isbn:
-        for c in without_isbn:
-            try:
-                gb = fetch_google_book(google_id=c['google_id'], fetch_json=fetch_json)
-            except Exception:
-                errors += 1
-                gb = None
-            if gb:
-                if gb.get('rating_avg') is not None:
-                    matched_ratings += 1
-                if gb.get('pages_median'):
-                    matched_pages += 1
-                _save_records([{'book_id': c['book_id'], **gb}])
-            else:
-                _save_records([{
-                    'book_id': c['book_id'], 'source': 'none',
-                    'rating_avg': None, 'rating_count': 0, 'pages_median': None, 'work_key': None,
-                }])
-            processed += 1
-            if progress_cb:
-                progress_cb(processed, matched_ratings)
-            if delay_seconds > 0:
-                time.sleep(delay_seconds)
 
     return {
         'candidates': len(candidates),
