@@ -5,6 +5,7 @@ import re
 import sqlite3
 import threading
 import time
+from datetime import datetime
 
 from bs4 import BeautifulSoup
 
@@ -181,7 +182,7 @@ def _parse_pub_year(pubdate):
     if not m:
         return None
     yr = int(m.group(1))
-    return yr if 1000 <= yr <= 2100 else None
+    return yr if 1000 <= yr <= (datetime.now().year + 1) else None
 
 
 def _estimate_hours(records, pages_median=None):
@@ -286,7 +287,9 @@ def serialize(row, detail=False, include_blurb=False):
 
 def _build_browse_query(con, query='', available_only=True, shelf='all', genre='', sort='',
                         min_rating=0.0, length='', era='', series='', tags=None, dedupe=True, hide_owned=False):
-    has_cp = con.execute('SELECT count(*) FROM catalog_priority').fetchone()[0] > 0
+    cp_row = con.execute('SELECT count(*) AS cnt, max(book_id) AS max_id FROM catalog_priority').fetchone()
+    has_cp = bool(cp_row['cnt'])
+    cp_max_id = int(cp_row['max_id'] or 0)
     clean_tags = [str(t).strip().lower() for t in (tags or []) if str(t).strip()]
     if clean_tags:
         ensure_tag_index(con)
@@ -300,12 +303,13 @@ def _build_browse_query(con, query='', available_only=True, shelf='all', genre='
         where.append('book_search MATCH ?')
         params.append(' AND '.join('"' + t.replace('"', '""') + '"*' for t in tokens))
 
+    joins.append('LEFT JOIN catalog_priority cp ON cp.book_id=b.id')
     if dedupe and has_cp:
-        joins.append('JOIN catalog_priority cp ON cp.book_id=b.id')
         if available_only:
-            where.append("cp.status='eligible'")
-    else:
-        joins.append('LEFT JOIN catalog_priority cp ON cp.book_id=b.id')
+            where.append("(cp.status='eligible' OR b.id > ?)")
+        else:
+            where.append('(cp.book_id IS NOT NULL OR b.id > ?)')
+        params.append(cp_max_id)
 
     joins.append('LEFT JOIN book_ratings br ON br.book_id=b.id')
 
@@ -386,14 +390,15 @@ def _build_browse_query(con, query='', available_only=True, shelf='all', genre='
         f"ELSE COALESCE(b.rating / 2.0, 0) - 0.55 END DESC, "
         f"coalesce(br.rating_count, 0) DESC, coalesce(cp.score, 0) DESC, b.id DESC"
     )
+    max_pub_year = str(datetime.now().year)
     order_map = {
         'relevance': 'bm25(book_search), b.title' if tokens else 'b.added DESC, b.id DESC',
         'recent': 'b.added DESC, b.id DESC',
         'rating': rating_order,
         'popular': f"coalesce(br.rating_count, 0) DESC, coalesce({_EFF_RATING_SQL}, 0) DESC, coalesce(cp.score, 0) DESC, b.id DESC",
         'priority': f"coalesce(cp.tier, 9) ASC, coalesce(cp.score, 0) DESC, coalesce({_EFF_RATING_SQL}, 0) DESC, b.id DESC",
-        'newest': "CASE WHEN substr(b.pubdate,1,4) > '0101' THEN substr(b.pubdate,1,10) ELSE '' END DESC, b.id DESC",
-        'oldest': "CASE WHEN substr(b.pubdate,1,4) > '0101' THEN 0 ELSE 1 END ASC, substr(b.pubdate,1,10) ASC, b.id ASC",
+        'newest': f"CASE WHEN substr(b.pubdate,1,4) BETWEEN '1000' AND '{max_pub_year}' THEN substr(b.pubdate,1,10) ELSE '' END DESC, b.id DESC",
+        'oldest': f"CASE WHEN substr(b.pubdate,1,4) BETWEEN '1000' AND '{max_pub_year}' THEN 0 ELSE 1 END ASC, substr(b.pubdate,1,10) ASC, b.id ASC",
         'title': 'b.title COLLATE NOCASE ASC, b.id ASC',
         'author': 'coalesce(b.author_sort, b.author) COLLATE NOCASE ASC, b.title COLLATE NOCASE ASC',
         'shortest': f"({_EST_HOURS_SQL} IS NULL) ASC, {_EST_HOURS_SQL} ASC, b.id ASC",
@@ -490,12 +495,18 @@ def tag_suggestions(query='', selected_tags=None, available_only=True, shelf='al
 def facets(available_only=True, dedupe=True, hide_owned=False):
     """Return live genre pill counts, shelf counts, and rating enrichment coverage."""
     with store.db() as con:
-        has_cp = con.execute('SELECT count(*) FROM catalog_priority').fetchone()[0] > 0
-        base_join = 'JOIN catalog_priority cp ON cp.book_id=b.id' if (dedupe and has_cp) else 'LEFT JOIN catalog_priority cp ON cp.book_id=b.id'
-        base_join += ' LEFT JOIN book_ratings br ON br.book_id=b.id'
+        cp_row = con.execute('SELECT count(*) AS cnt, max(book_id) AS max_id FROM catalog_priority').fetchone()
+        has_cp = bool(cp_row['cnt'])
+        cp_max_id = int(cp_row['max_id'] or 0)
+        base_join = 'LEFT JOIN catalog_priority cp ON cp.book_id=b.id LEFT JOIN book_ratings br ON br.book_id=b.id'
         conds = []
-        if dedupe and has_cp and available_only:
-            conds.append("cp.status='eligible'")
+        fparams = []
+        if dedupe and has_cp:
+            if available_only:
+                conds.append("(cp.status='eligible' OR b.id > ?)")
+            else:
+                conds.append('(cp.book_id IS NOT NULL OR b.id > ?)')
+            fparams.append(cp_max_id)
         if available_only:
             conds.append(_SUPPORTED_SQL)
         if hide_owned:
@@ -509,7 +520,8 @@ def facets(available_only=True, dedupe=True, hide_owned=False):
                 coalesce(sum(CASE WHEN {_EFF_RATING_SQL} >= 4.0 THEN 1 ELSE 0 END), 0) AS c_top,
                 coalesce(sum(CASE WHEN coalesce(cp.already_owned_audio,0)=0 AND NOT {_IN_PLEX_SQL} AND ({_EFF_RATING_SQL} >= 4.0 OR coalesce(cp.tier,9) <= 1) THEN 1 ELSE 0 END), 0) AS c_gems,
                 coalesce(sum(CASE WHEN {_IN_PLEX_SQL} THEN 1 ELSE 0 END), 0) AS c_plex
-            FROM books b {base_join}{where_sql}'''
+            FROM books b {base_join}{where_sql}''',
+            fparams,
         ).fetchone()
         shelves = {
             'all': int(srow['c_all'] or 0),
@@ -522,7 +534,8 @@ def facets(available_only=True, dedupe=True, hide_owned=False):
         genres = []
         if has_cp:
             grows = con.execute(
-                f'SELECT cp.genre_bucket, count(*) AS cnt FROM books b {base_join}{where_sql} GROUP BY cp.genre_bucket ORDER BY cnt DESC'
+                f'SELECT cp.genre_bucket, count(*) AS cnt FROM books b {base_join}{where_sql} GROUP BY cp.genre_bucket ORDER BY cnt DESC',
+                fparams,
             ).fetchall()
             for r in grows:
                 gb = r['genre_bucket']

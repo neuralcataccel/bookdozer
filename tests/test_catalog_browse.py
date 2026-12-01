@@ -239,3 +239,41 @@ def test_tag_suggestions_demotion_and_multi_tag_and_filter(tmp_path, monkeypatch
         r2 = client.get('/api/books?tag=Space+Opera&tag=War%2C+Future')
         assert r2.status_code == 200
         assert [b['id'] for b in r2.json()['items']] == [1]
+
+
+def test_new_acquisitions_visible_and_future_pubdate_demoted(tmp_path, monkeypatch):
+    _seed_browse_catalog(tmp_path, monkeypatch)
+    with store.db() as con:
+        # id=6 added AFTER catalog_priority (max_id=5), plus id=7 with a bogus future year 3008
+        con.executemany(
+            '''INSERT INTO books(id,title,author,author_sort,series,series_index,path,formats,language,has_cover,added,description,rating,tags,publisher,pubdate,identifiers,want_to_read,priority_list,supported)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+            [
+                (
+                    6, 'The AI-Driven Leader', 'Geoff Woods', 'Woods, Geoff', None, None, 'b6',
+                    json.dumps([{'format': 'EPUB', 'name': 'ai', 'uncompressed_size': 300000}]),
+                    'eng', 1, '2026-11-30', 'Leadership with AI.', None,
+                    json.dumps(['tech leader books']), 'Wiley', '2025-12-26', '{}', None, None, 1,
+                ),
+                (
+                    7, 'The Samurai Swordsman', 'Stephen Turnbull', 'Turnbull, Stephen', None, None, 'b7',
+                    json.dumps([{'format': 'EPUB', 'name': 'sam', 'uncompressed_size': 300000}]),
+                    'eng', 1, '2026-11-29', 'Typo year 3008.', None,
+                    json.dumps(['History']), 'Tuttle', '3008-02-20 05:00:00+00:00', '{}', None, None, 1,
+                ),
+            ],
+        )
+        con.execute('DELETE FROM book_tags')
+
+    # Both newly acquired books appear under dedupe=True while old duplicate id=4 stays hidden
+    res = catalogue.search(sort='newest', dedupe=True)
+    ids = [b['id'] for b in res['items']]
+    assert 6 in ids and 7 in ids and 4 not in ids
+    # Real 2025 pubdate outranks bogus 3008 future pubdate
+    assert ids[0] == 6
+    assert ids[-1] == 7
+    assert next(b for b in res['items'] if b['id'] == 7)['pub_year'] is None
+
+    # Tag picker immediately surfaces tags on newly acquired books
+    titems = catalogue.tag_suggestions(query='tech leader', dedupe=True)['items']
+    assert any(x['tag'] == 'tech leader books' and x['count'] == 1 for x in titems)
