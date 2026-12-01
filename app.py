@@ -632,8 +632,22 @@ def colab_stage(payload: BookRequest):
         raise HTTPException(503, f'Could not stage book for Colab Ultra: {exc}') from exc
 
 
+class ColabRunnerStartRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    gpu: str = Field(default='L4', max_length=16)
+    max_books: int = Field(default=0, ge=0, le=250)
+    max_hours: float = Field(default=12.0, ge=0.5, le=22.0)
+    whisper_model: str = Field(default='small.en', max_length=32)
+
+
+class ColabRunnerStopRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    force: bool = False
+
+
 @app.get('/api/colab/queue')
 def colab_queue():
+    import colab_runner
     with store.db() as con:
         rows = con.execute(
             "SELECT id AS job_id, book_id, title, author, voice_id AS voice, genre_bucket, status, "
@@ -650,8 +664,41 @@ def colab_queue():
         'running': running_cnt,
         'total': len(items),
         'items': items,
+        'runner': colab_runner.status(quick=True),
         'notebook_url': CONFIG.get('colab_notebook_url', ''),
     }
+
+
+@app.get('/api/colab/runner')
+def colab_runner_status(refresh: bool = False):
+    import colab_runner
+    if refresh:
+        colab_runner.check_auth(force=True)
+    return colab_runner.status(quick=not refresh)
+
+
+@app.post('/api/colab/runner/start', status_code=202)
+def colab_runner_start(payload: ColabRunnerStartRequest):
+    import colab_runner
+    try:
+        started, st = colab_runner.start_worker(
+            gpu=payload.gpu,
+            max_books=payload.max_books,
+            max_hours=payload.max_hours,
+            whisper_model=payload.whisper_model,
+        )
+        return {'started': started, **st}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.post('/api/colab/runner/stop')
+def colab_runner_stop(payload: ColabRunnerStopRequest | None = None):
+    import colab_runner
+    force = bool(payload.force) if payload is not None else False
+    return colab_runner.stop_worker(force=force)
 
 
 @app.post('/api/previews', status_code=202)

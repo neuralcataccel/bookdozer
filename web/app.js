@@ -1,6 +1,6 @@
 'use strict';
 const $ = id => document.getElementById(id);
-const state = {config:null,books:[],page:1,pages:1,query:'',view:'library',selected:null,style:'natural',jobs:[],colabJobs:[],searchAbort:null,previewId:null,previewNonce:0,queueSignature:'',colabSignature:'',lastFocus:null,shelf:'all',genre:'',sort:'',minRating:0,length:'',era:'',series:'',tags:[],tagSuggestions:[],tagHighlight:-1,hideOwned:false,rawEditions:false,layout:(localStorage.getItem('booksmith-layout')==='detail'?'detail':'grid'),facets:null};
+const state = {config:null,books:[],page:1,pages:1,query:'',view:'library',selected:null,style:'natural',jobs:[],colabJobs:[],colabRunner:null,searchAbort:null,previewId:null,previewNonce:0,queueSignature:'',colabSignature:'',lastFocus:null,shelf:'all',genre:'',sort:'',minRating:0,length:'',era:'',series:'',tags:[],tagSuggestions:[],tagHighlight:-1,hideOwned:false,rawEditions:false,layout:(localStorage.getItem('booksmith-layout')==='detail'?'detail':'grid'),facets:null};
 state.profiles=[];state.profile=null;state.profileBase=null;state.dictionary=null;state.bookNonce=0;state.chapterNonce=0;
 const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt = value => Number(value||0).toLocaleString();
@@ -488,23 +488,75 @@ function contextChoices(){const supported=state.config?.voices.find(v=>v.id===$(
 function qualityAction(j){if(!j.can_check_quality)return '';const q=j.quality;let label='Quality checks';if(q?.state==='complete')label=q.flags?`${q.flags} to hear · ${q.checked}/${q.total} checked`:`${q.checked}/${q.total} checked`;else if(q?.state==='queued'||q?.state==='running')label='Checks in progress';else if(q?.state==='failed')label='Checks unavailable';return `<button class="text-button quality-link ${q?.flags?'quality-flag':''}" data-quality-job="${j.id}">${escapeHTML(label)}</button>`;}
 const STATUS={review:'Ready for review',queued:'Waiting',running:'Narrating',delivering:'Delivering',awaiting_plex:'Indexing in Plex',ready:'Ready in Plex',failed:'Needs attention',cancelled:'Cancelled'};
 const COLAB_STATUS={queued:'Staged on Drive',running:'Synthesizing on Colab',awaiting_plex:'Indexing in Plex',ready:'Ready in Plex',failed:'Needs attention'};
+function renderColabRunner(){
+  const r=state.colabRunner;
+  const st=$('colab-runner-status'),lbtn=$('colab-launch-btn'),sbtn=$('colab-stop-btn'),gsel=$('colab-gpu-select');
+  if(!r||!st||!lbtn||!sbtn)return;
+  const qCnt=(state.colabJobs||[]).filter(x=>x.status==='queued').length;
+  if(r.running){
+    st.classList.remove('hidden','warn');
+    st.textContent=`⚡ Colab ${r.gpu} active (${r.completed||0} delivered${r.failed?` · ${r.failed} failed`:''}): ${r.last_message||r.phase}`;
+    lbtn.classList.add('hidden');
+    sbtn.classList.remove('hidden');
+    sbtn.disabled=Boolean(r.stop_requested);
+    sbtn.textContent=r.stop_requested?'Stopping after current book…':'■ Stop & release GPU';
+    if(gsel)gsel.disabled=true;
+  }else{
+    sbtn.classList.add('hidden');
+    lbtn.classList.remove('hidden');
+    if(gsel)gsel.disabled=false;
+    if(!r.authenticated){
+      st.classList.remove('hidden');st.classList.add('warn');
+      st.textContent='One-time Google sign-in required for automated Colab CLI (`colab usage` on host).';
+      lbtn.disabled=true;lbtn.textContent='Sign-in needed on host';
+    }else{
+      lbtn.disabled=qCnt===0;
+      lbtn.textContent=`▶ Launch Colab Ultra GPU (${qCnt} queued)`;
+      const msg=r.error?`Last run error: ${r.error}`:(r.last_message||r.usage||'');
+      if(msg){st.classList.remove('hidden');st.classList.toggle('warn',Boolean(r.error));st.textContent=msg;}
+      else{st.classList.add('hidden');}
+    }
+  }
+}
+$('colab-launch-btn')?.addEventListener('click',async()=>{
+  const btn=$('colab-launch-btn');btn.disabled=true;btn.textContent='Provisioning Colab GPU…';
+  try{
+    const gpu=$('colab-gpu-select')?.value||'L4';
+    const res=await api('/api/colab/runner/start',{method:'POST',body:JSON.stringify({gpu,max_books:0,max_hours:12.0})});
+    state.colabRunner=res;
+    renderColabRunner();
+    toast(`Launching Colab Ultra ${gpu} worker! Books will auto-deliver to Plex & ABS and GPU will auto-stop when finished.`);
+    await poll();
+  }catch(e){toast(e.message,true);btn.disabled=false;renderColabRunner();}
+});
+$('colab-stop-btn')?.addEventListener('click',async()=>{
+  const btn=$('colab-stop-btn');btn.disabled=true;
+  try{
+    const res=await api('/api/colab/runner/stop',{method:'POST',body:JSON.stringify({force:false})});
+    state.colabRunner=res;
+    renderColabRunner();
+    toast('Colab worker will stop after the current book and release the GPU.');
+  }catch(e){toast(e.message,true);btn.disabled=false;}
+});
 function renderColabJobs(){
   const sec=$('colab-queue-section'),list=$('colab-queue-list');
   if(!sec||!list)return;
   const items=state.colabJobs||[];
+  const runnerActive=Boolean(state.colabRunner?.running);
+  sec.classList.toggle('hidden',items.length===0&&!runnerActive);
+  renderColabRunner();
   const sig=JSON.stringify(items);
   if(sig===state.colabSignature)return;
   state.colabSignature=sig;
-  sec.classList.toggle('hidden',items.length===0);
   if(!items.length){list.innerHTML='';return;}
   const qCnt=items.filter(x=>x.status==='queued').length;
   const rCnt=items.filter(x=>x.status==='running').length;
   const sum=$('colab-queue-summary');
   if(sum){
     const parts=[];
-    if(qCnt)parts.push(`${fmt(qCnt)} staged on Google Drive`);
-    if(rCnt)parts.push(`${fmt(rCnt)} running`);
-    sum.textContent=(parts.length?parts.join(' · ')+' — ':'')+'open Booksmith_Colab_Worker.ipynb on Colab Ultra to synthesize.';
+    if(qCnt)parts.push(`${fmt(qCnt)} queued`);
+    if(rCnt)parts.push(`${fmt(rCnt)} synthesizing`);
+    sum.textContent=(parts.length?parts.join(' · ')+' — ':'')+'auto-delivers to Plex & ABS and shuts down the Colab GPU when finished.';
   }
   list.innerHTML=items.map(j=>{
     const voice=state.config.voices.find(v=>v.id===j.voice)?.name||j.voice||'Qwen3 Baritone';
@@ -514,10 +566,10 @@ function renderColabJobs(){
     return `<article class="job-card colab-job-card"><div class="job-cover">${coverMarkup(book)}</div><div class="job-main"><div class="job-heading"><div><h3>${escapeHTML(j.title)}</h3><span class="job-author">${escapeHTML(j.author||'')}</span></div><span class="job-status ${stCls}">☁ ${escapeHTML(COLAB_STATUS[j.status]||j.status)}</span></div><div class="job-meta">${escapeHTML(voice)} · Qwen3-TTS 1.7B${ch?' · '+escapeHTML(ch):''}</div><div class="job-bottom"><span class="job-message">${escapeHTML(j.drive_bundle||'gdrive:BooksmithBatch/queue/'+j.job_id)}</span></div>${j.error?`<p class="job-error">${escapeHTML(j.error)}</p>`:''}</div></article>`;
   }).join('');
 }
-function renderJobs(){renderColabJobs();const books=state.jobs.filter(j=>j.kind==='book');const hasColab=(state.colabJobs||[]).length>0;if($('local-queue-heading'))$('local-queue-heading').classList.toggle('hidden',!(books.length>0&&hasColab));$('queue-empty').classList.toggle('hidden',books.length>0||hasColab);const signature=JSON.stringify(books);if(signature===state.queueSignature)return;state.queueSignature=signature;const html=books.map(j=>{const voice=state.config.voices.find(v=>v.id===j.options.voice)?.name||j.options.voice;const style=state.config.styles.find(s=>s.id===j.options.style)?.name||j.options.style;const book={id:j.book_id,title:j.title,cover:`/api/books/${j.book_id}/cover`};let actions='';if(j.status==='ready'&&j.plex_url)actions=(j.can_repair?`<button class="text-button" data-action="repair" data-job="${j.id}">Repair chapter</button>`:'')+`<a class="primary" href="${escapeHTML(j.plex_url)}" target="_blank" rel="noopener noreferrer">Open in Plex ↗</a>`;else if(j.status==='review')actions=`<button class="primary" data-action="approve-repair" data-job="${j.id}">Publish new edition</button><button class="text-button" data-action="cancel" data-job="${j.id}">Discard repair</button>`;else if(['queued','running'].includes(j.status))actions=`<button class="text-button" data-action="cancel" data-job="${j.id}">${j.cancel_requested?'Cancelling…':'Cancel'}</button>`;else if(['failed','cancelled','awaiting_plex'].includes(j.status))actions=`<button class="text-button" data-action="retry" data-job="${j.id}">${j.status==='awaiting_plex'?'Check Plex again':'Resume conversion'}</button>`;actions=qualityAction(j)+actions;const progress=j.status==='ready'||j.status==='awaiting_plex'?100:j.progress;let message=j.message;if(j.status==='running'&&j.total_chunks)message+=` · ${j.done_chunks}/${j.total_chunks} passages${j.eta_seconds?' · about '+clock(j.eta_seconds)+' left':''}`;return `<article class="job-card" data-job-card="${j.id}"><div class="job-cover">${coverMarkup(book)}</div><div class="job-main"><div class="job-heading"><div><h3>${escapeHTML(j.title)}</h3><span class="job-author">${escapeHTML(j.author)}</span></div><span class="job-status ${escapeHTML(j.status)}">${escapeHTML(STATUS[j.status]||j.status)}</span></div><div class="job-meta">${escapeHTML(voice)} · ${escapeHTML(style)} · ${Number(j.options.pace).toFixed(2)}×${j.audio_seconds?' · '+clock(j.audio_seconds)+' recorded':''}${j.total_chapters?' · '+j.total_chapters+' '+(j.total_chapters===1?'chapter':'chapters'):''}</div><progress class="job-progress" max="100" value="${progress}" aria-label="${escapeHTML(j.title)} conversion progress">${progress}%</progress><div class="job-bottom"><span class="job-message">${escapeHTML(message)}</span><div class="job-actions">${actions}</div></div>${j.repair_audio_url?`<p class="field-help">Listen to the repaired chapter before publishing:</p><audio controls preload="none" src="${escapeHTML(j.repair_audio_url)}" class="repair-player"></audio>`:''}${j.error?`<p class="job-error">${escapeHTML(j.error)}</p>`:''}</div></article>`;}).join('');const list=$('queue-list'),template=document.createElement('template');template.innerHTML=html;const prior=new Map([...list.children].map(n=>[n.dataset.jobCard,n]));const keys=new Map(books.map(j=>[j.id,JSON.stringify({...j,quality:null})]));const kept=new Set();[...template.content.children].forEach((fresh,i)=>{const old=prior.get(fresh.dataset.jobCard),key=keys.get(fresh.dataset.jobCard);const node=old?.dataset.renderKey===key?old:fresh;kept.add(node);if(node===old){const a=old.querySelector('[data-quality-job]'),b=fresh.querySelector('[data-quality-job]');if(a&&b){a.textContent=b.textContent;a.className=b.className;}}node.dataset.renderKey=key;if(list.children[i]!==node)list.insertBefore(node,list.children[i]||null);});for(const node of [...list.children])if(!kept.has(node))node.remove();}
+function renderJobs(){renderColabJobs();const books=state.jobs.filter(j=>j.kind==='book');const hasColab=(state.colabJobs||[]).length>0||Boolean(state.colabRunner?.running);if($('local-queue-heading'))$('local-queue-heading').classList.toggle('hidden',!(books.length>0&&hasColab));$('queue-empty').classList.toggle('hidden',books.length>0||hasColab);const signature=JSON.stringify(books);if(signature===state.queueSignature)return;state.queueSignature=signature;const html=books.map(j=>{const voice=state.config.voices.find(v=>v.id===j.options.voice)?.name||j.options.voice;const style=state.config.styles.find(s=>s.id===j.options.style)?.name||j.options.style;const book={id:j.book_id,title:j.title,cover:`/api/books/${j.book_id}/cover`};let actions='';if(j.status==='ready'&&j.plex_url)actions=(j.can_repair?`<button class="text-button" data-action="repair" data-job="${j.id}">Repair chapter</button>`:'')+`<a class="primary" href="${escapeHTML(j.plex_url)}" target="_blank" rel="noopener noreferrer">Open in Plex ↗</a>`;else if(j.status==='review')actions=`<button class="primary" data-action="approve-repair" data-job="${j.id}">Publish new edition</button><button class="text-button" data-action="cancel" data-job="${j.id}">Discard repair</button>`;else if(['queued','running'].includes(j.status))actions=`<button class="text-button" data-action="cancel" data-job="${j.id}">${j.cancel_requested?'Cancelling…':'Cancel'}</button>`;else if(['failed','cancelled','awaiting_plex'].includes(j.status))actions=`<button class="text-button" data-action="retry" data-job="${j.id}">${j.status==='awaiting_plex'?'Check Plex again':'Resume conversion'}</button>`;actions=qualityAction(j)+actions;const progress=j.status==='ready'||j.status==='awaiting_plex'?100:j.progress;let message=j.message;if(j.status==='running'&&j.total_chunks)message+=` · ${j.done_chunks}/${j.total_chunks} passages${j.eta_seconds?' · about '+clock(j.eta_seconds)+' left':''}`;return `<article class="job-card" data-job-card="${j.id}"><div class="job-cover">${coverMarkup(book)}</div><div class="job-main"><div class="job-heading"><div><h3>${escapeHTML(j.title)}</h3><span class="job-author">${escapeHTML(j.author)}</span></div><span class="job-status ${escapeHTML(j.status)}">${escapeHTML(STATUS[j.status]||j.status)}</span></div><div class="job-meta">${escapeHTML(voice)} · ${escapeHTML(style)} · ${Number(j.options.pace).toFixed(2)}×${j.audio_seconds?' · '+clock(j.audio_seconds)+' recorded':''}${j.total_chapters?' · '+j.total_chapters+' '+(j.total_chapters===1?'chapter':'chapters'):''}</div><progress class="job-progress" max="100" value="${progress}" aria-label="${escapeHTML(j.title)} conversion progress">${progress}%</progress><div class="job-bottom"><span class="job-message">${escapeHTML(message)}</span><div class="job-actions">${actions}</div></div>${j.repair_audio_url?`<p class="field-help">Listen to the repaired chapter before publishing:</p><audio controls preload="none" src="${escapeHTML(j.repair_audio_url)}" class="repair-player"></audio>`:''}${j.error?`<p class="job-error">${escapeHTML(j.error)}</p>`:''}</div></article>`;}).join('');const list=$('queue-list'),template=document.createElement('template');template.innerHTML=html;const prior=new Map([...list.children].map(n=>[n.dataset.jobCard,n]));const keys=new Map(books.map(j=>[j.id,JSON.stringify({...j,quality:null})]));const kept=new Set();[...template.content.children].forEach((fresh,i)=>{const old=prior.get(fresh.dataset.jobCard),key=keys.get(fresh.dataset.jobCard);const node=old?.dataset.renderKey===key?old:fresh;kept.add(node);if(node===old){const a=old.querySelector('[data-quality-job]'),b=fresh.querySelector('[data-quality-job]');if(a&&b){a.textContent=b.textContent;a.className=b.className;}}node.dataset.renderKey=key;if(list.children[i]!==node)list.insertBefore(node,list.children[i]||null);});for(const node of [...list.children])if(!kept.has(node))node.remove();}
 $('queue-list').addEventListener('click',async e=>{const button=e.target.closest('[data-action]');if(!button)return;if(button.dataset.action==='repair'){openRepair(button.dataset.job);return;}button.disabled=true;try{await api(`/api/jobs/${button.dataset.job}/${button.dataset.action}`,{method:'POST',body:'{}'});await poll();}catch(error){toast(error.message,true);button.disabled=false;}});
 let polling=false;
-async function poll(){if(polling||!state.config)return;polling=true;try{const [status,result,colab]=await Promise.all([api('/api/status'),api('/api/jobs'),api('/api/colab/queue').catch(()=>({items:[],queued:0}))]);state.jobs=result.items;state.colabJobs=colab.items||[];const totalQueued=(status.queue||0)+(status.colab_queue||0);$('stat-books').textContent=fmt(status.catalogue.total);$('stat-supported').textContent=fmt(status.catalogue.supported);$('stat-ready').textContent=fmt(status.ready);$('nav-total').textContent=fmt(status.catalogue.total);$('nav-queued').textContent=totalQueued;$('system-state').textContent=status.worker_alive?'Local narrator online':'Narrator offline';$('narrator-state').textContent=totalQueued?`${totalQueued} ${totalQueued===1?'book':'books'} queued (${status.queue||0} local · ${status.colab_queue||0} Colab)`:'Your narrator is ready';if(state.view==='queue')renderJobs();if(state.previewId){const job=state.jobs.find(j=>j.id===state.previewId);if(job)showPreview(job);}}catch{$('system-state').textContent='Reconnecting…';}finally{polling=false;}}
+async function poll(){if(polling||!state.config)return;polling=true;try{const [status,result,colab]=await Promise.all([api('/api/status'),api('/api/jobs'),api('/api/colab/queue').catch(()=>({items:[],queued:0,runner:null}))]);state.jobs=result.items;state.colabJobs=colab.items||[];state.colabRunner=colab.runner||null;const totalQueued=(status.queue||0)+(status.colab_queue||0);$('stat-books').textContent=fmt(status.catalogue.total);$('stat-supported').textContent=fmt(status.catalogue.supported);$('stat-ready').textContent=fmt(status.ready);$('nav-total').textContent=fmt(status.catalogue.total);$('nav-queued').textContent=totalQueued;$('system-state').textContent=status.worker_alive?'Local narrator online':'Narrator offline';$('narrator-state').textContent=totalQueued?`${totalQueued} ${totalQueued===1?'book':'books'} queued (${status.queue||0} local · ${status.colab_queue||0} Colab)`:'Your narrator is ready';if(state.view==='queue')renderJobs();if(state.previewId){const job=state.jobs.find(j=>j.id===state.previewId);if(job)showPreview(job);}}catch{$('system-state').textContent='Reconnecting…';}finally{polling=false;}}
 
 async function init(){try{state.config=await api('/api/config');$('contextual-pauses').checked=!!state.config.capabilities.contextual_pauses;$('contextual-pauses').disabled=!state.config.capabilities.contextual_pauses;$('nav-auditions').classList.toggle('hidden',!state.config.capabilities.auditions);$('voice').innerHTML=state.config.voices.map(v=>`<option value="${escapeHTML(v.id)}">${escapeHTML(v.name)} — ${escapeHTML(v.description)}</option>`).join('');$('voice').value=state.config.default_voice||state.config.voices[0].id;if($('basket-voice')){$('basket-voice').innerHTML='<option value="auto">Auto-cast by genre (Recommended)</option>'+state.config.voices.map(v=>`<option value="${escapeHTML(v.id)}">${escapeHTML(v.name)} — ${escapeHTML(v.description)}</option>`).join('');}$('style-options').innerHTML=state.config.styles.map(s=>`<button class="style-button" data-style="${s.id}">${escapeHTML(s.name)}</button>`).join('');$('delivery-library').textContent=state.config.library;let saved={};try{saved=JSON.parse(localStorage.getItem('booksmith-options')||'{}');}catch{}if(state.config.voices.some(v=>v.id===saved.voice))$('voice').value=saved.voice;if(Number(saved.pace)>=.75&&Number(saved.pace)<=1.25)$('pace').value=saved.pace;$('pace-label').textContent=Number($('pace').value).toFixed(2)+'×';if(typeof saved.skip_notes==='boolean')$('skip-notes').checked=saved.skip_notes;if(typeof saved.skip_frontmatter==='boolean')$('skip-frontmatter').checked=saved.skip_frontmatter;setStyle(state.config.styles.some(s=>s.id===saved.style)?saved.style:'natural',false);applyOptions({...selectedOptions(),...saved,style:state.style});setView(location.hash==='#queue'?'queue':location.hash==='#auditions'&&state.config.capabilities.auditions?'auditions':'library');await Promise.all([loadFacets(),loadBooks(),poll(),loadProfiles()]);if(state.facets?.basket_batch?.running)watchBasketColabBatch();document.dispatchEvent(new Event('booksmith-ready'));setInterval(poll,3000);}catch(error){$('book-grid').innerHTML=`<div class="load-error">${escapeHTML(error.message)} Refresh this page to reconnect.</div>`;}}
 init();

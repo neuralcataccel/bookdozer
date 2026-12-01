@@ -1,0 +1,574 @@
+"""Headless Google Colab Ultra runner using the official google-colab-cli.
+
+Automates the full Colab audiobook batch lifecycle from your host machine with zero
+browser clicks after one-time `colab` OAuth sign-in:
+1. Spins up a Colab GPU runtime (`colab new -s booksmith --gpu L4|A100`)
+2. Uploads colab_worker.py, abs_metadata.py, and Qwen3 golden voice anchors
+3. Installs Qwen3-TTS + faster-whisper + mutagen once per session
+4. For each queued book in `batch_jobs`:
+   - Uploads `packet.json.gz` straight to Colab NVMe (`/content/booksmith`)
+   - Synthesizes chapters + runs optional Whisper QA on the Colab GPU
+   - Downloads the completed bundle tarball back to your host machine
+   - Calls `colab_ingest.ingest_bundle()` to verify SHA-256s, publish to NAS,
+     scan Plex Booksmith library, and write Audiobookshelf metadata + ratings
+   - Cleans remote book scratch files so VM disk never fills up
+5. ALWAYS runs `colab stop -s booksmith` in a finally block so zero Compute
+   Units burn idle once the queue drains or the user stops the run.
+"""
+import hashlib
+import json
+import logging
+import os
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import colab_ingest
+import store
+from settings import CONFIG, ROOT, RUNTIME
+
+SESSION_NAME = 'booksmith'
+ALLOWED_GPUS = ('L4', 'A100', 'T4', 'H100')
+DEFAULT_GPU = 'L4'
+
+_LOCK = threading.Lock()
+_STOP_EVENT = threading.Event()
+_STATE = {
+    'running': False,
+    'phase': 'idle',
+    'gpu': DEFAULT_GPU,
+    'current_job_id': None,
+    'current_title': '',
+    'completed': 0,
+    'failed': 0,
+    'max_books': 0,
+    'started_at': None,
+    'finished_at': None,
+    'stop_requested': False,
+    'last_message': '',
+    'error': None,
+}
+_AUTH_CACHE = {'checked_at': 0.0, 'authenticated': None, 'account': '', 'usage': ''}
+
+_REMOTE_SETUP_SCRIPT = r"""
+import importlib.util, os, subprocess, sys, tarfile, torch
+from pathlib import Path
+
+root = Path('/content/booksmith')
+root.mkdir(parents=True, exist_ok=True)
+tar_path = Path('/content/booksmith-bootstrap.tar.gz')
+assert tar_path.is_file(), f'Missing bootstrap archive: {tar_path}'
+with tarfile.open(tar_path, 'r:gz') as tf:
+    tf.extractall(root)
+for sub in ('code', 'voices', 'queue', 'work', 'done', 'models', 'out'):
+    (root / sub).mkdir(parents=True, exist_ok=True)
+
+assert torch.cuda.is_available(), 'Colab session has no CUDA GPU attached!'
+gpu_name = torch.cuda.get_device_name(0)
+vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+auto_bs = 12 if vram_gb >= 70 else (8 if vram_gb >= 38 else (4 if vram_gb >= 20 else 2))
+
+if importlib.util.find_spec('qwen_tts') is None or importlib.util.find_spec('mutagen') is None or importlib.util.find_spec('faster_whisper') is None:
+    subprocess.run(
+        [sys.executable, '-m', 'pip', 'install', '-q', 'qwen-tts', 'soundfile', 'mutagen', 'faster-whisper', 'huggingface_hub'],
+        check=True,
+    )
+if shutil.which('ffmpeg') is None:
+    subprocess.run(['apt-get', '-qq', 'update'], check=True)
+    subprocess.run(['apt-get', '-qq', 'install', '-y', 'ffmpeg'], check=True)
+
+print(f'BOOKSMITH_SETUP_OK gpu={gpu_name} vram_gb={vram_gb:.1f} batch_size={auto_bs}', flush=True)
+""".strip()
+
+# Fix missing shutil import inside _REMOTE_SETUP_SCRIPT
+_REMOTE_SETUP_SCRIPT = _REMOTE_SETUP_SCRIPT.replace('import importlib.util, os,', 'import importlib.util, os, shutil,')
+
+
+def _remote_run_one_script(job_id, whisper_model='small.en'):
+    return f"""
+import hashlib, json, os, shutil, subprocess, sys, tarfile, torch
+from pathlib import Path
+
+job_id = {job_id!r}
+whisper_model = {whisper_model!r}
+root = Path('/content/booksmith')
+code_dir = root / 'code'
+queue_dir = root / 'queue'
+work_dir = root / 'work'
+done_dir = root / 'done'
+models_dir = root / 'models'
+voices_dir = root / 'voices'
+out_dir = root / 'out'
+hf_cache = models_dir / 'hf_cache'
+for d in (queue_dir, work_dir, done_dir, models_dir, voices_dir, out_dir, hf_cache):
+    d.mkdir(parents=True, exist_ok=True)
+
+vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+auto_bs = 12 if vram_gb >= 70 else (8 if vram_gb >= 38 else (4 if vram_gb >= 20 else 2))
+
+# Move uploaded packet from /content into queue_dir/<job_id>/packet.json.gz
+for p in list(queue_dir.iterdir()):
+    shutil.rmtree(p, ignore_errors=True)
+pkt_src = Path('/content/booksmith-current-packet.json.gz')
+assert pkt_src.is_file(), f'Missing uploaded packet: {{pkt_src}}'
+pkt_dir = queue_dir / job_id
+pkt_dir.mkdir(parents=True, exist_ok=True)
+shutil.move(str(pkt_src), str(pkt_dir / 'packet.json.gz'))
+
+cmd = [
+    sys.executable, str(code_dir / 'colab_worker.py'),
+    '--queue-dir', str(queue_dir),
+    '--work-dir', str(work_dir),
+    '--done-dir', str(done_dir),
+    '--models-dir', str(models_dir),
+    '--voices-dir', str(voices_dir),
+    '--backend', 'auto',
+    '--batch-size', str(auto_bs),
+    '--max-books', '1',
+    '--max-hours', '20.0',
+]
+if whisper_model:
+    cmd += ['--whisper-model', whisper_model]
+
+env = {{
+    **os.environ,
+    'PYTHONPATH': str(code_dir),
+    'PYTHONUNBUFFERED': '1',
+    'HF_HOME': str(hf_cache),
+    'HUGGINGFACE_HUB_CACHE': str(hf_cache / 'hub'),
+}}
+rc = subprocess.run(cmd, env=env).returncode
+if rc != 0:
+    raise RuntimeError(f'colab_worker exited with status {{rc}}')
+
+bundle_dir = done_dir / job_id
+if not (bundle_dir / 'bundle-complete.json').is_file():
+    raise RuntimeError(f'Missing bundle-complete.json in {{bundle_dir}}')
+
+# Pack and split into <=28 MiB chunks so Jupyter Contents API downloads never hit JSON payload limits
+tar_out = out_dir / f'{{job_id}}.tar'
+with tarfile.open(tar_out, 'w') as tf:
+    for item in sorted(bundle_dir.iterdir()):
+        if item.is_file():
+            tf.add(item, arcname=item.name)
+
+chunk_size = 28 * 1024 * 1024
+parts = []
+h = hashlib.sha256()
+with tar_out.open('rb') as src:
+    idx = 0
+    while True:
+        buf = src.read(chunk_size)
+        if not buf:
+            break
+        h.update(buf)
+        part_name = f'{{job_id}}.part{{idx:03d}}'
+        (out_dir / part_name).write_bytes(buf)
+        parts.append(part_name)
+        idx += 1
+tar_size = tar_out.stat().st_size
+tar_out.unlink(missing_ok=True)
+manifest = {{'job_id': job_id, 'parts': parts, 'tar_bytes': tar_size, 'tar_sha256': h.hexdigest()}}
+(out_dir / f'{{job_id}}.manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+print('BOOKSMITH_BOOK_OK', json.dumps(manifest), flush=True)
+""".strip()
+
+
+def _remote_cleanup_script(job_id):
+    return f"""
+import shutil
+from pathlib import Path
+root = Path('/content/booksmith')
+for p in (root / 'queue' / {job_id!r}, root / 'work' / {job_id!r}, root / 'done' / {job_id!r}):
+    if p.is_dir():
+        shutil.rmtree(p, ignore_errors=True)
+out_dir = root / 'out'
+if out_dir.is_dir():
+    for p in out_dir.glob({f'{job_id}.*'!r}):
+        p.unlink(missing_ok=True)
+print('BOOKSMITH_CLEAN_OK', {job_id!r}, flush=True)
+""".strip()
+
+
+def colab_cli_path():
+    configured = CONFIG.get('colab_cli')
+    if configured and Path(configured).is_file():
+        return str(configured)
+    local_venv = RUNTIME / 'colab-cli-env' / 'Scripts' / 'colab.exe'
+    if local_venv.is_file():
+        return str(local_venv)
+    local_posix = RUNTIME / 'colab-cli-env' / 'bin' / 'colab'
+    if local_posix.is_file():
+        return str(local_posix)
+    return shutil.which('colab')
+
+
+def _cli_env():
+    env = dict(os.environ)
+    env['PYTHONUTF8'] = '1'
+    env['PYTHONIOENCODING'] = 'utf-8'
+    env['NO_COLOR'] = '1'
+    env['RICH_NO_COLOR'] = '1'
+    return env
+
+
+def _run_cli(args, timeout=120):
+    cli = colab_cli_path()
+    if not cli:
+        raise RuntimeError('google-colab-cli is not installed. Expected under C:\\Booksmith\\colab-cli-env.')
+    cmd = [cli, *args]
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        timeout=timeout,
+        env=_cli_env(),
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+    )
+    return res
+
+
+def check_auth(force=False):
+    """Non-blocking check whether google-colab-cli already holds a stored OAuth token."""
+    now = time.time()
+    if not force and (now - _AUTH_CACHE['checked_at']) < 60.0 and _AUTH_CACHE['authenticated'] is not None:
+        return dict(_AUTH_CACHE)
+    cli = colab_cli_path()
+    if not cli:
+        return {'installed': False, 'authenticated': False, 'account': '', 'usage': ''}
+    # Inspect keyring directly in the colab-cli venv so we NEVER accidentally launch a browser popup from the server!
+    py = Path(cli).with_name('python.exe') if cli.lower().endswith('.exe') else Path(cli).with_name('python')
+    if not py.is_file():
+        return {'installed': True, 'authenticated': False, 'account': '', 'usage': ''}
+    probe = (
+        "import json, keyring; "
+        "raw = keyring.get_password('google-colab-cli', 'oauth_token'); "
+        "print(json.dumps({'has_token': bool(raw)}))"
+    )
+    has_token = False
+    try:
+        r = subprocess.run(
+            [str(py), '-c', probe],
+            capture_output=True, text=True, timeout=10, env=_cli_env(),
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            has_token = bool(json.loads(r.stdout.strip().splitlines()[-1]).get('has_token'))
+    except Exception:
+        has_token = False
+
+    account = ''
+    usage_text = ''
+    if has_token:
+        try:
+            u = _run_cli(['usage'], timeout=12)
+            if u.returncode == 0:
+                usage_text = ' '.join(ln.strip() for ln in u.stdout.splitlines() if ln.strip())[:180]
+        except Exception:
+            pass
+    _AUTH_CACHE.update(checked_at=now, authenticated=has_token, account=account, usage=usage_text)
+    return {'installed': True, 'authenticated': has_token, 'account': account, 'usage': usage_text}
+
+
+def _build_bootstrap_archive(dest_tar_gz):
+    voices_root = RUNTIME / 'data' / 'voices'
+    with tarfile.open(dest_tar_gz, 'w:gz') as tf:
+        for fname in ('colab_worker.py', 'abs_metadata.py'):
+            src = ROOT / fname
+            if not src.is_file():
+                raise FileNotFoundError(f'Missing required worker script: {src}')
+            tf.add(src, arcname=f'code/{fname}')
+        if voices_root.is_dir():
+            for p in sorted(voices_root.rglob('*')):
+                if p.is_file() and p.name in ('ref.wav', 'ref.txt', 'voice.json'):
+                    rel = p.relative_to(voices_root).as_posix()
+                    tf.add(p, arcname=f'voices/{rel}')
+
+
+def _safe_extract_tar(tar_path, dest_dir):
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(tar_path, 'r') as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            name = Path(member.name).name
+            if not name or '/' in member.name or '\\' in member.name or member.name.startswith('.'):
+                raise ValueError(f'Unsafe archive member: {member.name}')
+            target = dest_dir / name
+            with tf.extractfile(member) as src, target.open('wb') as dst:
+                shutil.copyfileobj(src, dst)
+
+
+def _next_queued_job():
+    with store.db() as con:
+        row = con.execute(
+            "SELECT id, book_id, title, author, voice_id, packet_path, drive_bundle "
+            "FROM batch_jobs WHERE status='queued' ORDER BY priority_score DESC, created ASC LIMIT 1"
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def _update_batch_job(job_id, **fields):
+    fields['updated'] = time.time()
+    cols = ', '.join(f'{k}=?' for k in fields)
+    with store.db() as con:
+        con.execute(f'UPDATE batch_jobs SET {cols} WHERE id=?', (*fields.values(), job_id))
+
+
+def _ensure_local_packet(job):
+    p = Path(job['packet_path']) if job.get('packet_path') else None
+    if p and p.is_file():
+        return p
+    local_dir = RUNTIME / 'data' / 'colab-staging' / 'queue' / job['id']
+    local_dir.mkdir(parents=True, exist_ok=True)
+    target = local_dir / 'packet.json.gz'
+    if target.is_file():
+        return target
+    drive_ref = job.get('drive_bundle') or f"gdrive:BooksmithBatch/queue/{job['id']}"
+    if shutil.which('rclone'):
+        res = subprocess.run(
+            ['rclone', 'copy', drive_ref, str(local_dir)],
+            capture_output=True, text=True, timeout=300,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        if res.returncode == 0 and target.is_file():
+            return target
+    raise FileNotFoundError(f"Could not locate packet.json.gz locally or on Drive for job {job['id']}")
+
+
+def _exec_remote_script(script_text, timeout=7200):
+    with tempfile.NamedTemporaryFile('w', suffix='.py', delete=False, encoding='utf-8') as tf:
+        tf.write(script_text)
+        tmp_path = Path(tf.name)
+    try:
+        res = _run_cli(['exec', '-s', SESSION_NAME, '--timeout', '0', '-f', str(tmp_path)], timeout=timeout)
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or f'exit {res.returncode}').strip()
+            raise RuntimeError(err[-400:])
+        return res.stdout
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def status(quick=False):
+    with _LOCK:
+        snap = dict(_STATE)
+    auth = check_auth(force=False) if not quick else {
+        'installed': bool(colab_cli_path()),
+        'authenticated': bool(_AUTH_CACHE['authenticated']) if _AUTH_CACHE['authenticated'] is not None else check_auth(force=False)['authenticated'],
+        'usage': _AUTH_CACHE['usage'],
+    }
+    snap.update(
+        cli_installed=auth['installed'],
+        authenticated=auth['authenticated'],
+        usage=auth.get('usage', ''),
+        allowed_gpus=list(ALLOWED_GPUS),
+    )
+    return snap
+
+
+def stop_worker(force=False):
+    _STOP_EVENT.set()
+    with _LOCK:
+        _STATE['stop_requested'] = True
+        if _STATE['running']:
+            _STATE['last_message'] = 'Stopping Colab session and releasing GPU…' if force else 'Will stop and release GPU after current book…'
+    if force:
+        try:
+            _run_cli(['stop', '-s', SESSION_NAME], timeout=30)
+        except Exception:
+            logging.warning('Force stop of Colab session failed', exc_info=True)
+    return status(quick=True)
+
+
+def start_worker(gpu=DEFAULT_GPU, max_books=0, max_hours=12.0, whisper_model='small.en', runner_ops=None):
+    """Launch the background Colab Ultra GPU runner (single-flight)."""
+    gpu = str(gpu or DEFAULT_GPU).upper().strip()
+    if gpu not in ALLOWED_GPUS:
+        raise ValueError(f'Unsupported GPU {gpu!r}. Choose one of {", ".join(ALLOWED_GPUS)}.')
+    max_books = max(0, min(250, int(max_books or 0)))
+    max_hours = max(0.5, min(22.0, float(max_hours or 12.0)))
+
+    if runner_ops is None:
+        auth = check_auth(force=True)
+        if not auth['installed']:
+            raise RuntimeError('google-colab-cli is not installed.')
+        if not auth['authenticated']:
+            raise RuntimeError('Colab CLI is not signed in yet. Run one-time `colab usage` login first.')
+
+    if _next_queued_job() is None:
+        raise ValueError('No queued Colab books found. Add books from your WantToRead basket first.')
+
+    with _LOCK:
+        if _STATE['running']:
+            return False, status(quick=True)
+        _STOP_EVENT.clear()
+        _STATE.update(
+            running=True,
+            phase='provisioning',
+            gpu=gpu,
+            current_job_id=None,
+            current_title='',
+            completed=0,
+            failed=0,
+            max_books=max_books,
+            started_at=time.time(),
+            finished_at=None,
+            stop_requested=False,
+            last_message=f'Provisioning Colab Ultra {gpu} GPU…',
+            error=None,
+        )
+
+    def _set(**kw):
+        with _LOCK:
+            _STATE.update(**kw)
+
+    def _default_ops():
+        return {
+            'new_session': lambda g: _run_cli(
+                ['new', '-s', SESSION_NAME, '--gpu', g, *(['--high-mem'] if g in ('A100', 'T4') else [])],
+                timeout=180,
+            ),
+            'upload': lambda local, remote: _run_cli(['upload', '-s', SESSION_NAME, str(local), remote], timeout=300),
+            'download': lambda remote, local: _run_cli(['download', '-s', SESSION_NAME, remote, str(local)], timeout=900),
+            'exec_script': _exec_remote_script,
+            'stop_session': lambda: _run_cli(['stop', '-s', SESSION_NAME], timeout=60),
+            'ingest': lambda d: colab_ingest.ingest_bundle(d),
+        }
+
+    ops = runner_ops or _default_ops()
+
+    def _run():
+        session_created = False
+        deadline = time.monotonic() + max_hours * 3600.0
+        incoming_root = RUNTIME / 'data' / 'colab-staging' / 'incoming'
+        incoming_root.mkdir(parents=True, exist_ok=True)
+        try:
+            # Ensure any stale session with the same name is cleared cleanly
+            try:
+                ops['stop_session']()
+            except Exception:
+                pass
+
+            res = ops['new_session'](gpu)
+            if getattr(res, 'returncode', 0) != 0:
+                raise RuntimeError(f"Failed to start Colab {gpu}: {(getattr(res, 'stderr', '') or getattr(res, 'stdout', '')).strip()[:300]}")
+            session_created = True
+
+            _set(phase='setup', last_message='Uploading Booksmith worker & golden voice anchors…')
+            with tempfile.NamedTemporaryFile(suffix='.tar.gz', delete=False) as tf:
+                boot_tar = Path(tf.name)
+            try:
+                _build_bootstrap_archive(boot_tar)
+                up = ops['upload'](boot_tar, 'content/booksmith-bootstrap.tar.gz')
+                if getattr(up, 'returncode', 0) != 0:
+                    raise RuntimeError(f"Bootstrap upload failed: {(getattr(up, 'stderr', '') or getattr(up, 'stdout', '')).strip()[:240]}")
+            finally:
+                boot_tar.unlink(missing_ok=True)
+
+            _set(phase='setup', last_message='Installing Qwen3-TTS 1.7B + Whisper QA on Colab GPU…')
+            ops['exec_script'](_REMOTE_SETUP_SCRIPT, timeout=900)
+
+            done_cnt = 0
+            fail_cnt = 0
+            consec_failures = 0
+
+            while not _STOP_EVENT.is_set():
+                if time.monotonic() >= deadline:
+                    _set(last_message='Reached session time cap; stopping cleanly and releasing GPU.')
+                    break
+                if max_books and done_cnt >= max_books:
+                    _set(last_message=f'Reached batch cap ({max_books} books); releasing GPU.')
+                    break
+                job = _next_queued_job()
+                if not job:
+                    _set(last_message='All queued Colab books complete! Releasing GPU.')
+                    break
+
+                jid = job['id']
+                title = job['title']
+                _set(phase='synthesizing', current_job_id=jid, current_title=title,
+                     last_message=f'Synthesizing "{title}" on Colab {gpu}…')
+                _update_batch_job(jid, status='running', error=None)
+
+                try:
+                    pkt = _ensure_local_packet(job)
+                    up_pkt = ops['upload'](pkt, 'content/booksmith-current-packet.json.gz')
+                    if getattr(up_pkt, 'returncode', 0) != 0:
+                        raise RuntimeError(f"Packet upload failed: {(getattr(up_pkt, 'stderr', '') or getattr(up_pkt, 'stdout', '')).strip()[:200]}")
+
+                    ops['exec_script'](_remote_run_one_script(jid, whisper_model=whisper_model), timeout=7200)
+
+                    _set(phase='ingesting', last_message=f'Downloading & delivering "{title}" to Plex + ABS…')
+                    manifest_local = incoming_root / f'{jid}.manifest.json'
+                    dl_m = ops['download'](f'content/booksmith/out/{jid}.manifest.json', manifest_local)
+                    if getattr(dl_m, 'returncode', 0) != 0:
+                        raise RuntimeError(f"Manifest download failed: {(getattr(dl_m, 'stderr', '') or getattr(dl_m, 'stdout', '')).strip()[:200]}")
+                    manifest = json.loads(manifest_local.read_text(encoding='utf-8'))
+                    manifest_local.unlink(missing_ok=True)
+
+                    local_tar = incoming_root / f'{jid}.tar'
+                    h = hashlib.sha256()
+                    with local_tar.open('wb') as out_f:
+                        for part_name in manifest['parts']:
+                            part_local = incoming_root / part_name
+                            dl_p = ops['download'](f'content/booksmith/out/{part_name}', part_local)
+                            if getattr(dl_p, 'returncode', 0) != 0:
+                                raise RuntimeError(f"Part {part_name} download failed: {(getattr(dl_p, 'stderr', '') or getattr(dl_p, 'stdout', '')).strip()[:200]}")
+                            data = part_local.read_bytes()
+                            h.update(data)
+                            out_f.write(data)
+                            part_local.unlink(missing_ok=True)
+                    if manifest.get('tar_sha256') and h.hexdigest() != manifest['tar_sha256']:
+                        raise RuntimeError('Downloaded bundle archive SHA-256 mismatch.')
+
+                    bundle_dir = incoming_root / jid
+                    if bundle_dir.exists():
+                        shutil.rmtree(bundle_dir, ignore_errors=True)
+                    _safe_extract_tar(local_tar, bundle_dir)
+                    local_tar.unlink(missing_ok=True)
+
+                    ops['ingest'](bundle_dir)
+                    done_cnt += 1
+                    consec_failures = 0
+                    _set(completed=done_cnt, last_message=f'Delivered "{title}" to Plex + ABS ({done_cnt} done).')
+                    try:
+                        ops['exec_script'](_remote_cleanup_script(jid), timeout=60)
+                    except Exception:
+                        pass
+                except Exception as exc:
+                    logging.warning('Colab runner book %s (%s) failed: %s', jid, title, exc)
+                    _update_batch_job(jid, status='failed', error=str(exc)[:400])
+                    fail_cnt += 1
+                    consec_failures += 1
+                    _set(failed=fail_cnt, last_message=f'Failed "{title}": {str(exc)[:140]}')
+                    if consec_failures >= 3:
+                        raise RuntimeError(f'Stopped after 3 consecutive failures (last: {exc})')
+        except Exception as exc:
+            logging.exception('Colab Ultra runner stopped with error')
+            _set(error=str(exc)[:300], last_message=f'Stopped: {str(exc)[:180]}')
+        finally:
+            if session_created:
+                _set(phase='stopping', last_message='Shutting down Colab GPU to stop Compute Unit burn…')
+                try:
+                    ops['stop_session']()
+                except Exception:
+                    logging.warning('Failed to stop Colab session %s', SESSION_NAME, exc_info=True)
+            _set(
+                running=False,
+                phase='idle',
+                current_job_id=None,
+                current_title='',
+                finished_at=time.time(),
+            )
+            check_auth(force=True)
+
+    threading.Thread(target=_run, daemon=True, name='booksmith-colab-runner').start()
+    return True, status(quick=True)

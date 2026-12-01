@@ -1,0 +1,157 @@
+import hashlib
+import io
+import json
+import tarfile
+import time
+from types import SimpleNamespace
+from fastapi.testclient import TestClient
+
+import app
+import catalogue
+import colab_runner
+import store
+
+
+def _seed_runner_env(tmp_path, monkeypatch):
+    import worker
+    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'booksmith.sqlite')
+    monkeypatch.setattr(store, 'prepare_dirs', lambda: None)
+    monkeypatch.setattr(catalogue, 'sync', lambda force=False: None)
+    monkeypatch.setattr(worker, 'start', lambda: None)
+    monkeypatch.setattr(worker, 'stop', lambda: None)
+    monkeypatch.setattr(app.AUTH, 'enabled', False)
+    monkeypatch.setattr(colab_runner, 'RUNTIME', tmp_path / 'runtime')
+    store.init()
+
+    pkt = tmp_path / 'runtime' / 'data' / 'colab-staging' / 'queue' / 'job1' / 'packet.json.gz'
+    pkt.parent.mkdir(parents=True, exist_ok=True)
+    pkt.write_bytes(b'dummy-packet-gz')
+    now = time.time()
+    with store.db() as con:
+        con.execute(
+            '''INSERT INTO batch_jobs(
+                   id, book_id, edition_key, work_key, title, author, voice_id, genre_bucket,
+                   status, priority_score, packet_path, drive_bundle,
+                   chapters_done, chapters_total, audio_seconds, cu_estimate,
+                   qa_summary, error, created, updated
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+            (
+                'job1', 101, 'ek1', '101', 'Test Space Novel', 'Jane Author',
+                'qwen3-baritone-crisp', 'scifi_space_opera', 'queued', 90.0,
+                str(pkt), 'gdrive:BooksmithBatch/queue/job1',
+                0, 5, 0.0, 0.0, '{}', None, now, now,
+            ),
+        )
+    return pkt
+
+
+def test_colab_runner_end_to_end_and_auto_stop(tmp_path, monkeypatch):
+    _seed_runner_env(tmp_path, monkeypatch)
+    events = []
+    ingested_dirs = []
+
+    # Build a synthetic valid tar archive + manifest that fake download will serve
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode='w') as tf:
+        payload = b'{"job_id": "job1"}'
+        info = tarfile.TarInfo('bundle-complete.json')
+        info.size = len(payload)
+        tf.addfile(info, io.BytesIO(payload))
+    tar_bytes = tar_buf.getvalue()
+    tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+    manifest_bytes = json.dumps({
+        'job_id': 'job1',
+        'parts': ['job1.part000'],
+        'tar_bytes': len(tar_bytes),
+        'tar_sha256': tar_sha,
+    }).encode('utf-8')
+
+    def fake_new(gpu):
+        events.append(('new', gpu))
+        return SimpleNamespace(returncode=0, stdout='ok', stderr='')
+
+    def fake_upload(local, remote):
+        events.append(('upload', remote))
+        return SimpleNamespace(returncode=0, stdout='ok', stderr='')
+
+    def fake_download(remote, local):
+        events.append(('download', remote))
+        if remote.endswith('.manifest.json'):
+            local.write_bytes(manifest_bytes)
+        else:
+            local.write_bytes(tar_bytes)
+        return SimpleNamespace(returncode=0, stdout='ok', stderr='')
+
+    def fake_exec(script, timeout=0):
+        events.append(('exec', 'setup' if 'BOOKSMITH_SETUP_OK' in script else ('clean' if 'BOOKSMITH_CLEAN_OK' in script else 'run_one')))
+        return 'ok'
+
+    def fake_stop():
+        events.append(('stop',))
+        return SimpleNamespace(returncode=0, stdout='stopped', stderr='')
+
+    def fake_ingest(bundle_dir):
+        ingested_dirs.append(bundle_dir)
+        assert (bundle_dir / 'bundle-complete.json').is_file()
+        with store.db() as con:
+            con.execute("UPDATE batch_jobs SET status='ready' WHERE id='job1'")
+        return {'status': 'ready'}
+
+    started, st = colab_runner.start_worker(
+        gpu='L4',
+        max_books=1,
+        runner_ops={
+            'new_session': fake_new,
+            'upload': fake_upload,
+            'download': fake_download,
+            'exec_script': fake_exec,
+            'stop_session': fake_stop,
+            'ingest': fake_ingest,
+        },
+    )
+    assert started is True
+    for _ in range(60):
+        cur = colab_runner.status(quick=True)
+        if not cur['running']:
+            break
+        time.sleep(0.05)
+
+    cur = colab_runner.status(quick=True)
+    assert cur['running'] is False
+    assert cur['completed'] == 1
+    assert cur['failed'] == 0
+    assert cur['error'] is None
+    assert len(ingested_dirs) == 1
+    assert ('new', 'L4') in events
+    assert ('upload', 'content/booksmith-bootstrap.tar.gz') in events
+    assert ('upload', 'content/booksmith-current-packet.json.gz') in events
+    assert events[-1] == ('stop',)
+
+
+def test_safe_extract_tar_blocks_traversal(tmp_path):
+    bad_tar = tmp_path / 'bad.tar'
+    with tarfile.open(bad_tar, 'w') as tf:
+        data = b'evil'
+        info = tarfile.TarInfo('../escape.txt')
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+    try:
+        colab_runner._safe_extract_tar(bad_tar, tmp_path / 'out')
+        assert False, 'Expected ValueError on path traversal'
+    except ValueError as exc:
+        assert 'Unsafe archive member' in str(exc)
+
+
+def test_colab_runner_api_routes(tmp_path, monkeypatch):
+    _seed_runner_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(colab_runner, 'check_auth', lambda force=False: {'installed': True, 'authenticated': True, 'account': '', 'usage': '500 CUs'})
+    with TestClient(app.app, base_url='http://127.0.0.1:8787', client=('127.0.0.1', 50000)) as client:
+        q = client.get('/api/colab/queue')
+        assert q.status_code == 200
+        qdata = q.json()
+        assert qdata['queued'] == 1
+        assert qdata['runner']['authenticated'] is True
+
+        st = client.get('/api/colab/runner')
+        assert st.status_code == 200
+        assert st.json()['running'] is False
