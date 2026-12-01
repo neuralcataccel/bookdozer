@@ -237,8 +237,9 @@ def _run_cli(args, timeout=120):
 def check_auth(force=False):
     """Non-blocking check whether google-colab-cli already holds a stored OAuth token."""
     now = time.time()
-    if not force and (now - _AUTH_CACHE['checked_at']) < 60.0 and _AUTH_CACHE['authenticated'] is not None:
-        return dict(_AUTH_CACHE)
+    ttl = 60.0 if _AUTH_CACHE['authenticated'] else 10.0
+    if not force and _AUTH_CACHE['authenticated'] is not None and (now - _AUTH_CACHE['checked_at']) < ttl:
+        return {'installed': bool(colab_cli_path()), **_AUTH_CACHE}
     cli = colab_cli_path()
     if not cli:
         return {'installed': False, 'authenticated': False, 'account': '', 'usage': ''}
@@ -360,11 +361,7 @@ def _exec_remote_script(script_text, timeout=7200):
 def status(quick=False):
     with _LOCK:
         snap = dict(_STATE)
-    auth = check_auth(force=False) if not quick else {
-        'installed': bool(colab_cli_path()),
-        'authenticated': bool(_AUTH_CACHE['authenticated']) if _AUTH_CACHE['authenticated'] is not None else check_auth(force=False)['authenticated'],
-        'usage': _AUTH_CACHE['usage'],
-    }
+    auth = check_auth(force=not quick)
     snap.update(
         cli_installed=auth['installed'],
         authenticated=auth['authenticated'],
