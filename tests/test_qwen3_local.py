@@ -85,3 +85,57 @@ def test_qwen3_local_server_segment_splitting_and_audio_guard():
     tone = 0.2 * np.sin(2 * np.pi * 220 * t)
     ok_tone, reason2 = qwen3_local_server.segment_audio_ok('Hello world this is a test sentence.', tone, 24000)
     assert ok_tone and reason2 == 'ok'
+
+
+def test_colab_stage_and_queue_api(tmp_path, monkeypatch):
+    import colab_packet
+    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'colab_stage.sqlite')
+    monkeypatch.setattr(store, 'prepare_dirs', lambda: None)
+    monkeypatch.setattr(catalogue, 'sync', lambda *a, **kw: None)
+    monkeypatch.setattr(worker, 'start', lambda: None)
+    monkeypatch.setattr(worker, 'stop', lambda: None)
+    monkeypatch.setattr(booksmith_app.AUTH, 'enabled', False)
+    store.init()
+
+    seen = {}
+
+    def fake_stage(book_id, voice=None, style=None, pace=None, upload=True):
+        seen.update({'book_id': book_id, 'voice': voice, 'upload': upload})
+        with store.db() as con:
+            con.execute(
+                '''INSERT INTO batch_jobs
+                   (id, book_id, edition_key, work_key, title, author, voice_id, genre_bucket, status,
+                    priority_score, packet_path, drive_bundle, chapters_done, chapters_total,
+                    audio_seconds, cu_estimate, qa_summary, error, created, updated)
+                   VALUES ('j-colab-1',?,'j-colab-1','42','Dune','Frank Herbert',?,'scifi_space_opera','queued',
+                           0,'/tmp/p.gz','gdrive:BooksmithBatch/queue/j-colab-1',0,20,0,0,'{}',NULL,1,1)''',
+                (book_id, voice),
+            )
+        return {
+            'job_id': 'j-colab-1',
+            'book_id': book_id,
+            'title': 'Dune',
+            'author': 'Frank Herbert',
+            'voice': voice,
+            'chapters': 20,
+            'packet_bytes': 1234567,
+            'uploaded': True,
+        }
+
+    monkeypatch.setattr(colab_packet, 'stage_book_for_colab', fake_stage)
+
+    with TestClient(booksmith_app.app, base_url='http://127.0.0.1:8787', client=('127.0.0.1', 50000)) as client:
+        csrf = store.meta('csrf', 'test-token')
+        r = client.post(
+            '/api/colab/stage',
+            json={'book_id': 42, 'voice': 'qwen3-baritone-crisp'},
+            headers={'x-booksmith-token': csrf},
+        )
+        assert r.status_code == 202
+        assert r.json()['uploaded'] is True
+        assert seen == {'book_id': 42, 'voice': 'qwen3-baritone-crisp', 'upload': True}
+
+        q = client.get('/api/colab/queue')
+        assert q.status_code == 200
+        assert q.json()['queued'] == 1
+        assert q.json()['items'][0]['title'] == 'Dune'

@@ -614,6 +614,62 @@ def prepare_book_packet(book_id, queue_dir, engine='qwen3', voice=None, speaker=
     }
 
 
+def stage_book_for_colab(book_id, voice=None, style=None, pace=None, upload=True, force=True,
+                         queue_dir=None, remote_queue=None, rclone_runner=None):
+    """Prepare one book packet and upload it to Google Drive for Colab Ultra synthesis."""
+    import subprocess
+    qdir = Path(queue_dir) if queue_dir else (RUNTIME / 'data' / 'colab-staging' / 'queue')
+    res = prepare_book_packet(
+        int(book_id),
+        qdir,
+        engine='qwen3',
+        voice=voice,
+        style=style,
+        pace=pace,
+        build_m4b=True,
+        auto_pronunciation=False,
+        force=force,
+    )
+    job_dir = Path(res['packet_path']).parent
+    remote_base = str(remote_queue or CONFIG.get('colab_remote_queue', 'gdrive:BooksmithBatch/queue')).rstrip('/')
+    remote_target = f"{remote_base}/{res['job_id']}"
+    uploaded = False
+    if upload:
+        if rclone_runner:
+            rclone_runner(job_dir, remote_target)
+        else:
+            proc = subprocess.run(
+                ['rclone', 'copy', str(job_dir), remote_target],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f'rclone upload to Google Drive failed: {(proc.stderr or proc.stdout).strip()[:240]}')
+        uploaded = True
+
+    now = time.time()
+    store.init()
+    with store.db() as con:
+        con.execute(
+            '''INSERT OR REPLACE INTO batch_jobs
+               (id, book_id, edition_key, work_key, title, author, voice_id, genre_bucket, status,
+                priority_score, packet_path, drive_bundle, chapters_done, chapters_total,
+                audio_seconds, cu_estimate, qa_summary, error, created, updated)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+            (
+                res['job_id'], int(book_id), res['job_id'], str(book_id), res['title'], res['author'],
+                res['voice'], res['genre_bucket'], 'queued', 0.0, res['packet_path'], remote_target,
+                0, int(res['chapters']), 0.0, 0.0, '{}', None, now, now,
+            ),
+        )
+    res['uploaded'] = uploaded
+    res['remote_path'] = remote_target
+    res['notebook_url'] = CONFIG.get('colab_notebook_url', '')
+    return res
+
+
 def select_priority_book_ids(limit, tier=None, skip_owned=True, exclude_book_ids=None):
     """Select top eligible Calibre book_ids from catalog_priority (excluding already published/queued)."""
     store.init()

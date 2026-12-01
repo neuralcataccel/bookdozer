@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#111a19"><title>Booksmith — from shelf to speaker</title>
-  <link rel="icon" href="/static/mark.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/style.css?v=8de98047a799">
-  <script src="/static/app.js?v=9bf7c43e493f" defer></script><script src="/static/review.js?v=051d689f4326" defer></script><link rel="stylesheet" href="/static/review.css?v=1eb13ce27083">
+  <link rel="icon" href="/static/mark.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/style.css?v=b902b26c2250">
+  <script src="/static/app.js?v=ec60bdaeb9f7" defer></script><script src="/static/review.js?v=051d689f4326" defer></script><link rel="stylesheet" href="/static/review.css?v=1eb13ce27083">
 </head>
 <body>
 <div class="app-shell">
@@ -141,7 +141,7 @@
   </div>
   <div class="drawer-footer">
     <div class="preview-panel"><button class="secondary" id="preview-button">▶ Preview this book</button><span id="preview-status" role="status">Hear a passage from the selected book or story.</span><audio id="preview-player" controls class="hidden" preload="none" aria-label="Book preview"></audio></div>
-    <div class="drawer-action"><button class="primary" id="convert-button">Create audiobook <span>→</span></button><p>Plex · <span id="delivery-library">AudioBook</span> · Safe to close this page.</p></div>
+    <div class="drawer-action"><div class="drawer-action-row"><button class="primary" id="convert-button">Create audiobook (Local RTX) <span>→</span></button><button class="secondary colab-btn" id="colab-stage-btn" title="Prepare packet on CPU and upload to Google Drive for fast Colab Ultra A100/L4 batch synthesis">☁ Send to Colab Ultra</button></div><p>Local RTX GPU (0 CUs) or Colab Ultra batch · Plex <span id="delivery-library">AudioBook</span> · Safe to close this page.</p></div>
   </div>
 </section>
 <dialog id="pronunciation-dialog" class="review-dialog"><div class="review-scroll"><div class="drawer-top"><span class="eyebrow">CONTEXT-GUIDED PRONUNCIATION</span><button class="icon-button" id="close-pronunciations" aria-label="Close pronunciation review">×</button></div><h2 id="pronunciation-title"></h2><p id="pronunciation-voice"></p><label class="field-label" for="pronunciation-chapter">CHAPTER OR STORY TO CHECK</label><select id="pronunciation-chapter"></select><p class="field-help">Optional hosted text analysis suggests known readings. You approve each occurrence. Audio is generated locally.</p><div class="review-actions"><button class="primary" id="find-pronunciations">Find suggestions</button><button class="secondary" id="refresh-pronunciations">Refresh</button></div><p id="pronunciation-status" role="status"></p><div id="pronunciation-list"></div></div><div class="review-player"><p id="pronunciation-preview-status" role="status">Choose a reading and compare it with the usual narration.</p><audio id="pronunciation-preview-player" aria-label="Pronunciation preview" controls preload="none" class="hidden"></audio></div></dialog>

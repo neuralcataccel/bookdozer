@@ -553,6 +553,39 @@ def convert(payload: BookRequest):
     return result
 
 
+@app.post('/api/colab/stage', status_code=202)
+def colab_stage(payload: BookRequest):
+    options = payload.checked()
+    import colab_packet
+    try:
+        return colab_packet.stage_book_for_colab(
+            payload.book_id,
+            voice=options['voice'],
+            style=options['style'],
+            pace=options['pace'],
+            upload=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        logging.exception('Failed to stage book %s for Colab Ultra', payload.book_id)
+        raise HTTPException(503, f'Could not stage book for Colab Ultra: {exc}') from exc
+
+
+@app.get('/api/colab/queue')
+def colab_queue():
+    with store.db() as con:
+        rows = con.execute(
+            "SELECT id AS job_id, book_id, title, author, voice_id AS voice, status, chapters_total AS total_chapters, updated "
+            "FROM batch_jobs WHERE status='queued' ORDER BY updated DESC LIMIT 50"
+        ).fetchall()
+    return {
+        'queued': len(rows),
+        'items': [dict(r) for r in rows],
+        'notebook_url': CONFIG.get('colab_notebook_url', ''),
+    }
+
+
 @app.post('/api/previews', status_code=202)
 def preview(payload: PreviewRequest):
     options = payload.checked()

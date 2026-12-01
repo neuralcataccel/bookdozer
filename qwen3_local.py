@@ -161,6 +161,32 @@ def _ensure_process():
     return _PROC
 
 
+def _send_request(payload):
+    with _LOCK:
+        _cancel_idle_timer()
+        proc = _ensure_process()
+        try:
+            proc.stdin.write(json.dumps(payload, ensure_ascii=False) + '\n')
+            proc.stdin.flush()
+            resp_line = proc.stdout.readline()
+        except OSError as exc:
+            logging.warning('Local Qwen3 GPU worker pipe broken; restarting: %s', exc)
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            globals()['_PROC'] = None
+            raise Qwen3Unavailable('Local Qwen3 GPU worker disconnected; will retry safely.') from exc
+        if not resp_line:
+            globals()['_PROC'] = None
+            raise Qwen3Unavailable('Local Qwen3 GPU worker exited unexpectedly (see logs/qwen3-local.log).')
+        resp = json.loads(resp_line)
+        _schedule_idle_shutdown()
+    if not resp.get('ok'):
+        raise RuntimeError(f"Qwen3 local synthesis failed: {resp.get('error', 'unknown error')}")
+    return resp
+
+
 def render(text, options, out_path, pause_seconds=0.0):
     """Render one text chunk to `out_path` (24 kHz PCM-16 WAV) using the local RTX GPU."""
     if CONFIG.get('qwen3_check_frigate', True) and not native_speech.frigate_available():
@@ -177,31 +203,37 @@ def render(text, options, out_path, pause_seconds=0.0):
         'language': options.get('language', 'English'),
         'pause_seconds': float(pause_seconds or 0.0),
         'output_wav': str(Path(out_path)),
+        'batch_size': int(CONFIG.get('qwen3_batch_size', 2)),
     }
-
     t0 = time.perf_counter()
-    with _LOCK:
-        _cancel_idle_timer()
-        proc = _ensure_process()
-        try:
-            proc.stdin.write(json.dumps(payload, ensure_ascii=False) + '\n')
-            proc.stdin.flush()
-            resp_line = proc.stdout.readline()
-        except OSError as exc:
-            logging.warning('Local Qwen3 GPU worker pipe broken; restarting: %s', exc)
-            _PROC_REF = proc
-            try:
-                _PROC_REF.kill()
-            except Exception:
-                pass
-            globals()['_PROC'] = None
-            raise Qwen3Unavailable('Local Qwen3 GPU worker disconnected; will retry safely.') from exc
-        if not resp_line:
-            globals()['_PROC'] = None
-            raise Qwen3Unavailable('Local Qwen3 GPU worker exited unexpectedly (see logs/qwen3-local.log).')
-        resp = json.loads(resp_line)
-        _schedule_idle_shutdown()
-
-    if not resp.get('ok'):
-        raise RuntimeError(f"Qwen3 local synthesis failed: {resp.get('error', 'unknown error')}")
+    resp = _send_request(payload)
     return float(resp['audio_seconds']), float(resp.get('synthesis_seconds') or (time.perf_counter() - t0))
+
+
+def render_batch(items, options, batch_size=None):
+    """Render a batch of chunks `[{text, output_wav, pause_seconds}]` using length-bucketed GPU batching."""
+    if not items:
+        return []
+    if CONFIG.get('qwen3_check_frigate', True) and not native_speech.frigate_available():
+        raise Qwen3Unavailable('Waiting for camera/GPU headroom; completed audio is retained.')
+
+    spec = voice_casting.qwen3_voice_spec(options.get('voice'))
+    payload = {
+        'cmd': 'render_batch',
+        'items': [
+            {
+                'text': str(it['text']),
+                'output_wav': str(Path(it['output_wav'])),
+                'pause_seconds': float(it.get('pause_seconds') or 0.0),
+            }
+            for it in items
+        ],
+        'mode': spec['mode'],
+        'voice_ref_id': spec.get('voice_ref_id', ''),
+        'speaker': spec['speaker'],
+        'instruct': options.get('instruct') or spec.get('instruct', ''),
+        'language': options.get('language', 'English'),
+        'batch_size': int(batch_size or CONFIG.get('qwen3_batch_size', 2)),
+    }
+    resp = _send_request(payload)
+    return [(float(r['audio_seconds']), float(r['synthesis_seconds'])) for r in resp['results']]

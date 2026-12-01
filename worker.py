@@ -109,22 +109,36 @@ def process_preview(job):
         (root/'preview-source.json').write_text(json.dumps({'book_id':options['_preview_book'],'chapter':options.get('chapter',0),'parts':parts}),encoding='utf-8')
     store.update_job(job['id'], total_chunks=len(parts), total_chapters=1, message='Recording your voice preview')
     duration, spent = 0.0, 0.0
-    for i, text in enumerate(parts):
+    if speech.is_qwen3(options) and len(parts) > 1:
+        import pronunciation
         check_cancel(job['id'])
-        p = root / f'{i:04}.wav'
-        render_options=dict(options)
-        if preview_contexts is not None:
-            render_options['_chunk_occurrences']=preview_contexts[i]
-            render_options['_context_renderer']=1
-        if options.get('pause_mode')=='paragraph':render_options['_pause_seconds']=options['paragraph_pause'] if boundaries[i] or i==len(parts)-1 else 0
-        d, s = speech.generate(text, render_options, p)
-        duration += d
-        spent += s
-        store.update_job(job['id'], done_chunks=i+1, audio_seconds=duration, synthesis_seconds=spent)
+        batch_items = []
+        for i, text in enumerate(parts):
+            remapped, _, _ = pronunciation.remap(text, options.get('pronunciations', []), [])
+            pause = (options['paragraph_pause'] if boundaries[i] or i == len(parts) - 1 else 0.0) if options.get('pause_mode') == 'paragraph' else speech.style_info(options.get('style', 'natural'))['pause']
+            batch_items.append({'text': remapped, 'output_wav': root / f'{i:04}.wav', 'pause_seconds': pause})
+        results = qwen3_local.render_batch(batch_items, options)
+        duration = sum(d for d, _ in results)
+        spent = sum(s for _, s in results)
+        store.update_job(job['id'], done_chunks=len(parts), audio_seconds=duration, synthesis_seconds=spent)
+    else:
+        for i, text in enumerate(parts):
+            check_cancel(job['id'])
+            p = root / f'{i:04}.wav'
+            render_options=dict(options)
+            if preview_contexts is not None:
+                render_options['_chunk_occurrences']=preview_contexts[i]
+                render_options['_context_renderer']=1
+            if options.get('pause_mode')=='paragraph':render_options['_pause_seconds']=options['paragraph_pause'] if boundaries[i] or i==len(parts)-1 else 0
+            d, s = speech.generate(text, render_options, p)
+            duration += d
+            spent += s
+            store.update_job(job['id'], done_chunks=i+1, audio_seconds=duration, synthesis_seconds=spent)
     concat = root / 'chunks.txt'
     concat.write_text('\n'.join("file '" + (root / f'{i:04}.wav').as_posix().replace("'", "'\\''") + "'" for i in range(len(parts))), encoding='utf-8')
     output = root / 'preview.mp3'
-    ffmpeg(['-f', 'concat', '-safe', '0', '-i', str(concat), '-c:a', 'libmp3lame', '-b:a', '96k', str(output)])
+    p_bitrate = '128k' if speech.is_qwen3(options) else '96k'
+    ffmpeg(['-f', 'concat', '-safe', '0', '-i', str(concat), '-c:a', 'libmp3lame', '-b:a', p_bitrate, str(output)])
     store.update_job(job['id'], status='ready', message='Your preview is ready', done_chapters=1, output_path=str(output))
 
 
@@ -348,69 +362,138 @@ def process_book(job):
         chapter_index = {'number': cidx, 'title': chapter['title'], 'chunks': []}
         chapter_seconds = 0.0
         store.update_job(job['id'], message=f"Chapter {cidx} of {len(chapters)} · {chapter['title']}")
-        for tidx, text in enumerate(chapter['chunks']):
-            check_cancel(job['id'])
-            p = chapter_root / f'{tidx:05}.wav'
-            span_id,piece_index=chunk_sources[tidx]
-            span=spans_by_id[span_id];piece=span['pieces'][piece_index]
-            render_options=dict(options)
-            if options.get('_occurrences'):
-                render_options['_chunk_occurrences']=occurrence_phones.chunk_occurrences(plan,span,piece,options['_occurrences'])
-            if options.get('pause_mode')=='paragraph':
-                last_piece=piece_index==len(span['pieces'])-1
-                render_options['_pause_seconds']=(options['chapter_pause'] if tidx==len(chapter['chunks'])-1 else options['paragraph_pause']) if last_piece else 0
-            if not p.exists() and text in legacy:
-                previous, seconds = legacy[text]
-                try:
-                    read_duration(previous)
-                    temporary = p.with_suffix('.tmp.wav')
-                    shutil.copy2(previous, temporary)
-                    temporary.replace(p)
-                    timings[f'{cidx}/{tidx}'] = seconds
+        if speech.is_qwen3(options):
+            import pronunciation
+            q_group = max(2, int(CONFIG.get('qwen3_chapter_group', 4)))
+            n_chunks = len(chapter['chunks'])
+            tidx = 0
+            while tidx < n_chunks:
+                check_cancel(job['id'])
+                pending_batch = []
+                batch_meta = []
+                while tidx < n_chunks and len(pending_batch) < q_group:
+                    text = chapter['chunks'][tidx]
+                    p = chapter_root / f'{tidx:05}.wav'
+                    span_id, piece_index = chunk_sources[tidx]
+                    span = spans_by_id[span_id]
+                    if options.get('pause_mode') == 'paragraph':
+                        last_piece = piece_index == len(span['pieces']) - 1
+                        pause = (options['chapter_pause'] if tidx == n_chunks - 1 else options['paragraph_pause']) if last_piece else 0.0
+                    else:
+                        pause = speech.style_info(options.get('style', 'natural'))['pause']
+                    if p.is_file():
+                        try:
+                            dur = read_duration(p)
+                            done += 1
+                            total_audio += dur
+                            chapter_index['chunks'].append({'span_id': span_id, 'piece': piece_index,
+                                                            'start_seconds': chapter_seconds, 'duration': dur,
+                                                            'engine': speech.engine_descriptor(options)})
+                            chapter_seconds += dur
+                            wavs.append(p)
+                            tidx += 1
+                            continue
+                        except Exception:
+                            p.unlink()
+                    remapped, _, _ = pronunciation.remap(text, options.get('pronunciations', []), [])
+                    pending_batch.append({'text': remapped, 'output_wav': p, 'pause_seconds': pause})
+                    batch_meta.append((tidx, p, span_id, piece_index))
+                    tidx += 1
+                if pending_batch:
+                    last_error = None
+                    results = None
+                    for attempt in range(3):
+                        try:
+                            results = qwen3_local.render_batch(pending_batch, options)
+                            last_error = None
+                            break
+                        except Qwen3Unavailable:
+                            raise
+                        except Exception as exc:
+                            last_error = exc
+                            if attempt < 2:
+                                STOP.wait(attempt + 1)
+                    if last_error:
+                        raise last_error
+                    for (b_tidx, b_p, b_span, b_piece), (dur, secs) in zip(batch_meta, results):
+                        timings[f'{cidx}/{b_tidx}'] = secs
+                        done += 1
+                        total_audio += dur
+                        chapter_index['chunks'].append({'span_id': b_span, 'piece': b_piece,
+                                                        'start_seconds': chapter_seconds, 'duration': dur,
+                                                        'engine': speech.engine_descriptor(options)})
+                        chapter_seconds += dur
+                        wavs.append(b_p)
                     elapsed = sum(timings.values())
                     temp = timing_file.with_suffix('.tmp')
                     temp.write_text(json.dumps(timings))
                     temp.replace(timing_file)
-                except (OSError, ValueError, RuntimeError):
-                    logging.warning('Legacy chunk could not be reused for %s chapter %s chunk %s', job['id'], cidx, tidx)
-            if p.is_file():
-                try:
-                    duration = read_duration(p)
-                    speech.validate_cached(text,render_options,p)
-                except Exception:
-                    p.unlink()
-            if not p.is_file():
-                last_error = None
-                for attempt in range(3):
+                    store.update_job(job['id'], done_chunks=done, audio_seconds=total_audio, synthesis_seconds=elapsed)
+                    service_preview()
+        else:
+            for tidx, text in enumerate(chapter['chunks']):
+                check_cancel(job['id'])
+                p = chapter_root / f'{tidx:05}.wav'
+                span_id,piece_index=chunk_sources[tidx]
+                span=spans_by_id[span_id];piece=span['pieces'][piece_index]
+                render_options=dict(options)
+                if options.get('_occurrences'):
+                    render_options['_chunk_occurrences']=occurrence_phones.chunk_occurrences(plan,span,piece,options['_occurrences'])
+                if options.get('pause_mode')=='paragraph':
+                    last_piece=piece_index==len(span['pieces'])-1
+                    render_options['_pause_seconds']=(options['chapter_pause'] if tidx==len(chapter['chunks'])-1 else options['paragraph_pause']) if last_piece else 0
+                if not p.exists() and text in legacy:
+                    previous, seconds = legacy[text]
                     try:
-                        duration, seconds = speech.generate(text, render_options, p)
+                        read_duration(previous)
+                        temporary = p.with_suffix('.tmp.wav')
+                        shutil.copy2(previous, temporary)
+                        temporary.replace(p)
                         timings[f'{cidx}/{tidx}'] = seconds
                         elapsed = sum(timings.values())
                         temp = timing_file.with_suffix('.tmp')
                         temp.write_text(json.dumps(timings))
                         temp.replace(timing_file)
-                        last_error = None
-                        break
-                    except Exception as exc:
-                        last_error = exc
-                        if attempt < 2:
-                            STOP.wait(attempt + 1)
-                if last_error:
-                    raise last_error
-            done += 1
-            total_audio += duration
-            span_id, piece_index = chunk_sources[tidx]
-            chapter_index['chunks'].append({'span_id': span_id, 'piece': piece_index,
-                                           'start_seconds': chapter_seconds, 'duration': duration})
-            if speech.is_native(options):chapter_index['chunks'][-1]['engine']=speech.engine_descriptor(options)
-            receipt=speech.context_receipt(text,render_options,p)
-            if receipt:
-                chapter_index['chunks'][-1]['pronunciations']=receipt['outcomes']
-                chapter_index['chunks'][-1]['phone_input_sha256']=receipt['phone_input_sha256']
-            chapter_seconds += duration
-            wavs.append(p)
-            store.update_job(job['id'], done_chunks=done, audio_seconds=total_audio, synthesis_seconds=elapsed)
-            service_preview()
+                    except (OSError, ValueError, RuntimeError):
+                        logging.warning('Legacy chunk could not be reused for %s chapter %s chunk %s', job['id'], cidx, tidx)
+                if p.is_file():
+                    try:
+                        duration = read_duration(p)
+                        speech.validate_cached(text,render_options,p)
+                    except Exception:
+                        p.unlink()
+                if not p.is_file():
+                    last_error = None
+                    for attempt in range(3):
+                        try:
+                            duration, seconds = speech.generate(text, render_options, p)
+                            timings[f'{cidx}/{tidx}'] = seconds
+                            elapsed = sum(timings.values())
+                            temp = timing_file.with_suffix('.tmp')
+                            temp.write_text(json.dumps(timings))
+                            temp.replace(timing_file)
+                            last_error = None
+                            break
+                        except Exception as exc:
+                            last_error = exc
+                            if attempt < 2:
+                                STOP.wait(attempt + 1)
+                    if last_error:
+                        raise last_error
+                done += 1
+                total_audio += duration
+                span_id, piece_index = chunk_sources[tidx]
+                chapter_index['chunks'].append({'span_id': span_id, 'piece': piece_index,
+                                               'start_seconds': chapter_seconds, 'duration': duration})
+                if speech.is_native(options):chapter_index['chunks'][-1]['engine']=speech.engine_descriptor(options)
+                receipt=speech.context_receipt(text,render_options,p)
+                if receipt:
+                    chapter_index['chunks'][-1]['pronunciations']=receipt['outcomes']
+                    chapter_index['chunks'][-1]['phone_input_sha256']=receipt['phone_input_sha256']
+                chapter_seconds += duration
+                wavs.append(p)
+                store.update_job(job['id'], done_chunks=done, audio_seconds=total_audio, synthesis_seconds=elapsed)
+                service_preview()
         if options.get('_pause_policy'):
             store.update_job(job['id'],message=f"Reviewing sentence and paragraph timing · chapter {cidx}")
             wavs,pause_result=context_pauses.chapter(job,plan,cidx-1,wavs,chapter_index,options,lambda:check_cancel(job['id']))
