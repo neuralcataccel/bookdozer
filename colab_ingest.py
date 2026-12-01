@@ -146,8 +146,21 @@ def ingest_bundle(bundle_dir, dry_run=False, allow_flagged=False, skip_plex=Fals
     if not skip_plex:
         try:
             plex_delivery.scan(relative)
+            # Poll briefly so Plex indexes the newly scanned folder and applies the Goodreads/Audible rating
+            confirmed = None
+            for _ in range(12):
+                time.sleep(2.5)
+                confirmed = plex_delivery.confirm_import({
+                    'output_path': str(final),
+                    'book_id': manifest.get('calibre_id') or 0,
+                })
+                if confirmed:
+                    break
+            if confirmed:
+                with store.db() as con:
+                    con.execute("UPDATE batch_jobs SET status='ready', updated=? WHERE id=?", (time.time(), job_id))
         except Exception:
-            logging.exception('Deferred Plex scan for Colab bundle %s', job_id)
+            logging.exception('Deferred Plex scan/confirm for Colab bundle %s', job_id)
 
     return {
         'status': 'published',

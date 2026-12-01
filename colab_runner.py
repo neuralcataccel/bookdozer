@@ -379,7 +379,7 @@ def _ensure_local_packet(job):
     raise FileNotFoundError(f"Could not locate packet.json.gz locally or on Drive for job {job['id']}")
 
 
-def _exec_remote_script(script_text, timeout=7200, on_line=None, session_name=SESSION_NAME):
+def _exec_remote_script(script_text, timeout=72000, on_line=None, session_name=SESSION_NAME):
     cli = colab_cli_path()
     if not cli:
         raise RuntimeError('google-colab-cli is not installed.')
@@ -470,7 +470,7 @@ def _make_session_ops(session_name, base_ops=None):
         ),
         'upload': lambda local, remote: _run_cli(['upload', '-s', session_name, str(local), remote], timeout=300),
         'download': lambda remote, local: _run_cli(['download', '-s', session_name, remote, str(local)], timeout=900),
-        'exec_script': lambda script, timeout=7200, on_line=None: _exec_remote_script(
+        'exec_script': lambda script, timeout=72000, on_line=None: _exec_remote_script(
             script, timeout=timeout, on_line=on_line, session_name=session_name
         ),
         'stop_session': lambda: _run_cli(['stop', '-s', session_name], timeout=60),
@@ -672,9 +672,9 @@ def start_worker(gpu=DEFAULT_GPU, workers=1, max_books=0, max_hours=12.0, whispe
                         )
 
                     try:
-                        ops['exec_script'](_remote_run_one_script(jid, whisper_model=whisper_model), timeout=7200, on_line=_on_progress_line)
+                        ops['exec_script'](_remote_run_one_script(jid, whisper_model=whisper_model), timeout=72000, on_line=_on_progress_line)
                     except TypeError:
-                        ops['exec_script'](_remote_run_one_script(jid, whisper_model=whisper_model), timeout=7200)
+                        ops['exec_script'](_remote_run_one_script(jid, whisper_model=whisper_model), timeout=72000)
 
                     _set_worker(session_name, phase='ingesting', message=f'Downloading & delivering "{title}" to Plex + ABS…')
                     manifest_local = incoming_root / f'{jid}.manifest.json'
