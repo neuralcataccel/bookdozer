@@ -140,6 +140,14 @@
 .basket-actions{display:flex;flex-wrap:wrap;gap:9px;margin-left:auto}
 .basket-actions .primary{padding:8px 14px;gap:8px}
 
+.colab-queue-section{margin-bottom:26px}
+.colab-queue-head,.local-queue-head{margin:0 0 14px}
+.colab-queue-head h2,.local-queue-head h2{font-size:21px;margin:0}
+.colab-queue-head p{margin:4px 0 0;font-size:11.5px;color:var(--muted)}
+.colab-job-card{border-left:3px solid #356756;padding:16px 20px}
+.colab-job-card .job-cover{width:52px}
+.job-status.colab-queued{background:#e6f0ec;color:#1f523e}
+
 .card-series{display:inline-block;align-self:flex-start;margin-top:5px;padding:2px 7px;border-radius:4px;background:#eef1e8;color:#3d5a47;font-size:10px;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;transition:background .15s,color .15s}
 .card-series:hover{background:#244a3d;color:#f6f5eb}
 .card-meta-line{font-size:10px;color:#7e8a7f;margin-top:5px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;display:flex;align-items:center;gap:5px;flex-wrap:nowrap}

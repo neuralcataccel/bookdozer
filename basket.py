@@ -172,23 +172,10 @@ def toggle_want_to_read(book_id, saved=None, sync_calibre=True, calibre_writer=N
 
 
 def select_basket_books(limit=10, skip_owned=True, genre='', tags=None, query='', dedupe=True, exclude_queued=True):
-    """Return eligible WantToRead books ready for batch conversion."""
-    cap = max(1, min(100, int(limit)))
-    # Fetch a wider page so we can skip already-queued books cleanly and still hit `cap`.
-    res = catalogue.search(
-        query=query,
-        page=1,
-        available_only=True,
-        shelf='want_to_read',
-        genre=genre,
-        sort='priority',
-        tags=tags,
-        dedupe=dedupe,
-        hide_owned=skip_owned,
-        page_size=min(60, max(cap * 2, 24)),
-    )
-    items = list(res['items'])
-    if exclude_queued and items:
+    """Return eligible WantToRead books ready for batch conversion (paginating across all pages)."""
+    cap = max(1, min(250, int(limit)))
+    busy = set()
+    if exclude_queued:
         with store.db() as con:
             active_local = {
                 int(r[0]) for r in con.execute(
@@ -202,8 +189,38 @@ def select_basket_books(limit=10, skip_owned=True, genre='', tags=None, query=''
                 ).fetchall()
             }
         busy = active_local | active_colab
-        items = [b for b in items if int(b['id']) not in busy]
-    return items[:cap]
+
+    collected = []
+    seen = set()
+    page = 1
+    while len(collected) < cap:
+        res = catalogue.search(
+            query=query,
+            page=page,
+            available_only=True,
+            shelf='want_to_read',
+            genre=genre,
+            sort='priority',
+            tags=tags,
+            dedupe=dedupe,
+            hide_owned=skip_owned,
+            page_size=60,
+        )
+        items = res.get('items') or []
+        if not items:
+            break
+        for b in items:
+            bid = int(b['id'])
+            if bid in busy or bid in seen:
+                continue
+            seen.add(bid)
+            collected.append(b)
+            if len(collected) >= cap:
+                break
+        if page >= int(res.get('pages') or 1):
+            break
+        page += 1
+    return collected[:cap]
 
 
 def _resolve_voice(book, voice_choice):

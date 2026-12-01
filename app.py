@@ -390,11 +390,12 @@ def audition_audio(aid:str):
 def status():
     with store.db() as con:
         queued = con.execute("SELECT count(*) FROM jobs WHERE kind='book' AND status IN ('queued','running','delivering','awaiting_plex')").fetchone()[0]
+        colab_queued = con.execute("SELECT count(*) FROM batch_jobs WHERE status IN ('queued','running','awaiting_plex')").fetchone()[0]
         ready = con.execute("SELECT count(*) FROM jobs WHERE kind='book' AND status='ready'").fetchone()[0]
         row = con.execute("SELECT audio_seconds,synthesis_seconds FROM jobs WHERE kind='book' AND status='ready' AND synthesis_seconds>0 ORDER BY updated DESC LIMIT 1").fetchone()
     speed = round(row['audio_seconds'] / row['synthesis_seconds'], 1) if row else None
     import qwen3_local
-    return {'catalogue': catalogue.counts(), 'queue': queued, 'ready': ready, 'worker_alive': bool(worker.THREAD and worker.THREAD.is_alive()), 'engine_ready': qwen3_local.available() or all((MODELS / f).is_file() for f in ['kokoro-v1.0.onnx', 'voices-v1.0.bin']), 'measured_speed': speed, 'plex': plex_delivery.status(), 'catalog_synced': store.meta('catalog_synced')}
+    return {'catalogue': catalogue.counts(), 'queue': queued, 'colab_queue': colab_queued, 'ready': ready, 'worker_alive': bool(worker.THREAD and worker.THREAD.is_alive()), 'engine_ready': qwen3_local.available() or all((MODELS / f).is_file() for f in ['kokoro-v1.0.onnx', 'voices-v1.0.bin']), 'measured_speed': speed, 'plex': plex_delivery.status(), 'catalog_synced': store.meta('catalog_synced')}
 
 
 @app.get('/api/books')
@@ -500,7 +501,7 @@ class WantToReadRequest(BaseModel):
 class BasketBatchRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     voice: str = Field(default='auto', max_length=40)
-    limit: int = Field(default=10, ge=1, le=100)
+    limit: int = Field(default=10, ge=1, le=250)
     skip_owned: bool = True
     genre: str = Field(default='', max_length=40)
     tags: list[str] = Field(default_factory=list, max_length=10)
@@ -635,12 +636,20 @@ def colab_stage(payload: BookRequest):
 def colab_queue():
     with store.db() as con:
         rows = con.execute(
-            "SELECT id AS job_id, book_id, title, author, voice_id AS voice, status, chapters_total AS total_chapters, updated "
-            "FROM batch_jobs WHERE status='queued' ORDER BY updated DESC LIMIT 50"
+            "SELECT id AS job_id, book_id, title, author, voice_id AS voice, genre_bucket, status, "
+            "chapters_done, chapters_total AS total_chapters, drive_bundle, error, created, updated "
+            "FROM batch_jobs WHERE status IN ('queued','running','awaiting_plex','failed') "
+            "ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'awaiting_plex' THEN 2 ELSE 3 END, "
+            "updated DESC LIMIT 250"
         ).fetchall()
+    items = [dict(r) for r in rows]
+    queued_cnt = sum(1 for r in items if r['status'] == 'queued')
+    running_cnt = sum(1 for r in items if r['status'] == 'running')
     return {
-        'queued': len(rows),
-        'items': [dict(r) for r in rows],
+        'queued': queued_cnt,
+        'running': running_cnt,
+        'total': len(items),
+        'items': items,
         'notebook_url': CONFIG.get('colab_notebook_url', ''),
     }
 
