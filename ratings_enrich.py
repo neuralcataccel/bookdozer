@@ -430,7 +430,7 @@ def _select_candidates(limit=500, upgrade_thin=True):
             ORDER BY br.rating_count ASC, b.id ASC
             LIMIT ?
         ''', (int(limit),)).fetchall() if upgrade_thin else []
-        # 5. Remaining priority catalog.
+        # 5. Remaining priority catalog (ISBN-bearing works first, then title+author works).
         has_cp = con.execute('SELECT count(*) FROM catalog_priority').fetchone()[0] > 0
         if has_cp:
             rows = con.execute(f'''
@@ -440,8 +440,8 @@ def _select_candidates(limit=500, upgrade_thin=True):
                 LEFT JOIN book_ratings br ON br.book_id = b.id
                 WHERE cp.status = 'eligible'
                   AND {need_sql}
-                  AND b.identifiers IS NOT NULL AND b.identifiers != '' AND b.identifiers != '{{}}'
-                ORDER BY cp.tier ASC, cp.score DESC, b.id ASC
+                ORDER BY CASE WHEN b.identifiers IS NOT NULL AND b.identifiers != '' AND b.identifiers != '{{}}' THEN 0 ELSE 1 END,
+                         cp.tier ASC, cp.score DESC, b.id ASC
                 LIMIT ?
             ''', (int(limit),)).fetchall()
         else:
@@ -450,8 +450,9 @@ def _select_candidates(limit=500, upgrade_thin=True):
                 FROM books b
                 LEFT JOIN book_ratings br ON br.book_id = b.id
                 WHERE {need_sql}
-                  AND b.identifiers IS NOT NULL AND b.identifiers != '' AND b.identifiers != '{{}}'
-                ORDER BY coalesce(b.rating, 0) DESC, b.id DESC
+                  AND (b.supported = 1 OR b.supported IS NULL)
+                ORDER BY CASE WHEN b.identifiers IS NOT NULL AND b.identifiers != '' AND b.identifiers != '{{}}' THEN 0 ELSE 1 END,
+                         coalesce(b.rating, 0) DESC, b.id DESC
                 LIMIT ?
             ''', (int(limit),)).fetchall()
 
@@ -488,10 +489,8 @@ def _select_candidates(limit=500, upgrade_thin=True):
         bid = int(r['id'])
         if bid in seen:
             continue
-        isbn, gid = extract_identifiers(r['identifiers'])
-        if isbn or gid:
-            seen.add(bid)
-            out.append(_pack(r, False))
+        seen.add(bid)
+        out.append(_pack(r, False))
     return out
 
 
