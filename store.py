@@ -10,9 +10,12 @@ from settings import DB_PATH, WORK, prepare_dirs
 
 @contextlib.contextmanager
 def db():
-    con = sqlite3.connect(DB_PATH, timeout=15)
+    con = sqlite3.connect(DB_PATH, timeout=30)
     con.row_factory = sqlite3.Row
-    con.execute('PRAGMA busy_timeout=15000')
+    con.execute('PRAGMA busy_timeout=30000')
+    con.execute('PRAGMA synchronous=NORMAL')
+    con.execute('PRAGMA temp_store=MEMORY')
+    con.execute('PRAGMA cache_size=-32000')
     try:
         yield con
         con.commit()
@@ -139,12 +142,14 @@ def init():
             ('identifiers', 'TEXT'),
             ('want_to_read', 'INTEGER'),
             ('priority_list', 'INTEGER'),
+            ('supported', 'INTEGER'),
         ]:
             if col not in existing_cols:
                 con.execute(f'ALTER TABLE books ADD COLUMN {col} {ddl}')
         con.execute('CREATE INDEX IF NOT EXISTS books_rating ON books(rating DESC, id DESC)')
         con.execute('CREATE INDEX IF NOT EXISTS books_pubdate ON books(pubdate)')
         con.execute('CREATE INDEX IF NOT EXISTS books_series ON books(series, series_index)')
+        con.execute('CREATE INDEX IF NOT EXISTS books_supported ON books(supported)')
         br_cols = {r[1] for r in con.execute('PRAGMA table_info(book_ratings)')}
         for col, ddl in [
             ('calibre_synced_rating', 'REAL'),

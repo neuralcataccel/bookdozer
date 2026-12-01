@@ -12,6 +12,7 @@ import store
 from settings import LIBRARY, SUPPORTED, contained
 
 INDEX_LOCK = threading.Lock()
+_LAST_SYNC_MONO = 0.0
 
 
 def source_db():
@@ -21,7 +22,10 @@ def source_db():
 
 
 def sync(force=False):
+    global _LAST_SYNC_MONO
     with INDEX_LOCK:
+        if force and (time.monotonic() - _LAST_SYNC_MONO) < 5.0:
+            return
         stamp = str((LIBRARY / 'metadata.db').stat().st_mtime_ns)
         if not force and store.meta('catalog_stamp') == stamp:
             return
@@ -74,14 +78,15 @@ def sync(force=False):
             con.execute('DELETE FROM books')
             con.execute('DELETE FROM book_search')
             con.execute('DELETE FROM book_tags')
-            con.executemany('''INSERT INTO books(id,title,author,author_sort,series,series_index,path,formats,language,has_cover,added,pubdate,description,rating,tags,publisher,identifiers,want_to_read,priority_list)
-                VALUES (:id,:title,:author,:author_sort,:series,:series_index,:path,:formats,:language,:has_cover,:added,:pubdate,:description,:rating,:tags,:publisher,:identifiers,:want_to_read,:priority_list)''',
+            con.executemany('''INSERT INTO books(id,title,author,author_sort,series,series_index,path,formats,language,has_cover,added,pubdate,description,rating,tags,publisher,identifiers,want_to_read,priority_list,supported)
+                VALUES (:id,:title,:author,:author_sort,:series,:series_index,:path,:formats,:language,:has_cover,:added,:pubdate,:description,:rating,:tags,:publisher,:identifiers,:want_to_read,:priority_list,:supported)''',
                 ({**r,
                   'formats': json.dumps(formats.get(r['id'], [])),
                   'tags': json.dumps(tags_by_book.get(r['id'], []), ensure_ascii=False),
                   'identifiers': json.dumps(ids_by_book.get(r['id'], {}), ensure_ascii=False),
                   'want_to_read': want_to_read.get(r['id']),
-                  'priority_list': priority_list.get(r['id'])} for r in rows))
+                  'priority_list': priority_list.get(r['id']),
+                  'supported': 1 if any(f['format'] in SUPPORTED for f in formats.get(r['id'], [])) else 0} for r in rows))
             con.executemany('INSERT INTO book_search(rowid,title,author,series) VALUES (?,?,?,?)',
                             ((r['id'], r['title'], r['author'], r['series'] or '') for r in rows))
             tag_rows = []
@@ -98,6 +103,7 @@ def sync(force=False):
                 con.executemany('INSERT OR IGNORE INTO book_tags(book_id,tag,tag_lower) VALUES (?,?,?)', tag_rows)
             con.execute("INSERT OR REPLACE INTO meta VALUES ('catalog_stamp',?)", (stamp,))
             con.execute("INSERT OR REPLACE INTO meta VALUES ('catalog_synced',?)", (str(time.time()),))
+        _LAST_SYNC_MONO = time.monotonic()
         logging.info('Indexed %d books in %.2fs', len(rows), time.perf_counter() - started)
 
 
@@ -158,6 +164,11 @@ _EFF_RATING_SQL = "COALESCE(br.rating_avg, CASE WHEN b.rating > 0 THEN b.rating 
 _IN_PLEX_SQL = (
     "(EXISTS(SELECT 1 FROM jobs j WHERE j.book_id=b.id AND j.kind='book' AND j.status='ready') "
     "OR EXISTS(SELECT 1 FROM batch_jobs bj WHERE bj.book_id=b.id AND bj.status IN ('ready','awaiting_plex')))"
+)
+
+_SUPPORTED_SQL = (
+    "(b.supported = 1 OR (b.supported IS NULL AND EXISTS("
+    "SELECT 1 FROM json_each(b.formats) f WHERE json_extract(f.value,'$.format') IN ('EPUB','MOBI','AZW3','TXT'))))"
 )
 
 _TAG_RE = re.compile(r'<[^>]+>')
@@ -299,7 +310,7 @@ def _build_browse_query(con, query='', available_only=True, shelf='all', genre='
     joins.append('LEFT JOIN book_ratings br ON br.book_id=b.id')
 
     if available_only:
-        where.append("EXISTS(SELECT 1 FROM json_each(b.formats) f WHERE json_extract(f.value,'$.format') IN ('EPUB','MOBI','AZW3','TXT'))")
+        where.append(_SUPPORTED_SQL)
 
     shelf = (shelf or 'all').strip().lower()
     if shelf == 'want_to_read':
@@ -486,26 +497,27 @@ def facets(available_only=True, dedupe=True, hide_owned=False):
         if dedupe and has_cp and available_only:
             conds.append("cp.status='eligible'")
         if available_only:
-            conds.append("EXISTS(SELECT 1 FROM json_each(b.formats) f WHERE json_extract(f.value,'$.format') IN ('EPUB','MOBI','AZW3','TXT'))")
+            conds.append(_SUPPORTED_SQL)
         if hide_owned:
             conds.append(f'coalesce(cp.already_owned_audio, 0) = 0 AND NOT {_IN_PLEX_SQL}')
         where_sql = (' WHERE ' + ' AND '.join(conds)) if conds else ''
 
-        shelves = {}
-        shelves['all'] = con.execute(f'SELECT count(*) FROM books b {base_join}{where_sql}', ()).fetchone()[0]
-        extra = ' AND ' if where_sql else ' WHERE '
-        shelves['want_to_read'] = con.execute(
-            f'SELECT count(*) FROM books b {base_join}{where_sql}{extra}(coalesce(b.want_to_read,0)>0 OR coalesce(b.priority_list,0)>0)'
-        ).fetchone()[0]
-        shelves['top_rated'] = con.execute(
-            f'SELECT count(*) FROM books b {base_join}{where_sql}{extra}{_EFF_RATING_SQL} >= 4.0'
-        ).fetchone()[0]
-        shelves['unheard_gems'] = con.execute(
-            f'SELECT count(*) FROM books b {base_join}{where_sql}{extra}coalesce(cp.already_owned_audio,0)=0 AND NOT {_IN_PLEX_SQL} AND ({_EFF_RATING_SQL} >= 4.0 OR coalesce(cp.tier,9) <= 1)'
-        ).fetchone()[0]
-        shelves['in_plex'] = con.execute(
-            f'SELECT count(*) FROM books b {base_join}{where_sql}{extra}{_IN_PLEX_SQL}'
-        ).fetchone()[0]
+        srow = con.execute(
+            f'''SELECT
+                count(*) AS c_all,
+                coalesce(sum(CASE WHEN (coalesce(b.want_to_read,0)>0 OR coalesce(b.priority_list,0)>0) THEN 1 ELSE 0 END), 0) AS c_w2r,
+                coalesce(sum(CASE WHEN {_EFF_RATING_SQL} >= 4.0 THEN 1 ELSE 0 END), 0) AS c_top,
+                coalesce(sum(CASE WHEN coalesce(cp.already_owned_audio,0)=0 AND NOT {_IN_PLEX_SQL} AND ({_EFF_RATING_SQL} >= 4.0 OR coalesce(cp.tier,9) <= 1) THEN 1 ELSE 0 END), 0) AS c_gems,
+                coalesce(sum(CASE WHEN {_IN_PLEX_SQL} THEN 1 ELSE 0 END), 0) AS c_plex
+            FROM books b {base_join}{where_sql}'''
+        ).fetchone()
+        shelves = {
+            'all': int(srow['c_all'] or 0),
+            'want_to_read': int(srow['c_w2r'] or 0),
+            'top_rated': int(srow['c_top'] or 0),
+            'unheard_gems': int(srow['c_gems'] or 0),
+            'in_plex': int(srow['c_plex'] or 0),
+        }
 
         genres = []
         if has_cp:
@@ -607,5 +619,9 @@ def cover_path(bid):
 def counts():
     with store.db() as con:
         total = con.execute('SELECT count(*) FROM books').fetchone()[0]
-        supported = con.execute("SELECT count(*) FROM books b WHERE EXISTS(SELECT 1 FROM json_each(b.formats) f WHERE json_extract(f.value,'$.format') IN ('EPUB','MOBI','AZW3','TXT'))").fetchone()[0]
-    return {'total': total, 'supported': supported}
+        has_null = con.execute('SELECT 1 FROM books WHERE supported IS NULL LIMIT 1').fetchone()
+        if has_null:
+            supported = con.execute(f'SELECT count(*) FROM books b WHERE {_SUPPORTED_SQL}').fetchone()[0]
+        else:
+            supported = con.execute('SELECT count(*) FROM books WHERE supported=1').fetchone()[0]
+    return {'total': int(total), 'supported': int(supported)}
