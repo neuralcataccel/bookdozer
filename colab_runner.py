@@ -216,11 +216,14 @@ def _cli_env():
     return env
 
 
-def _run_cli(args, timeout=120):
+def _run_cli(args, timeout=120, extra_env=None):
     cli = colab_cli_path()
     if not cli:
         raise RuntimeError('google-colab-cli is not installed. Expected under C:\\Booksmith\\colab-cli-env.')
     cmd = [cli, *args]
+    env = _cli_env()
+    if extra_env:
+        env.update(extra_env)
     res = subprocess.run(
         cmd,
         capture_output=True,
@@ -228,7 +231,7 @@ def _run_cli(args, timeout=120):
         encoding='utf-8',
         errors='replace',
         timeout=timeout,
-        env=_cli_env(),
+        env=env,
         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
     )
     return res
@@ -461,8 +464,9 @@ def start_worker(gpu=DEFAULT_GPU, max_books=0, max_hours=12.0, whisper_model='sm
     def _default_ops():
         return {
             'new_session': lambda g: _run_cli(
-                ['new', '-s', SESSION_NAME, '--gpu', g, *(['--high-mem'] if g in ('A100', 'T4') else [])],
-                timeout=180,
+                ['new', '-s', SESSION_NAME, '--gpu', g],
+                timeout=95,
+                extra_env={'COLAB_CLI_ASSIGN_RETRIES': '0', 'COLAB_CLI_REQUEST_TIMEOUT': '85'},
             ),
             'upload': lambda local, remote: _run_cli(['upload', '-s', SESSION_NAME, str(local), remote], timeout=300),
             'download': lambda remote, local: _run_cli(['download', '-s', SESSION_NAME, remote, str(local)], timeout=900),
@@ -475,6 +479,7 @@ def start_worker(gpu=DEFAULT_GPU, max_books=0, max_hours=12.0, whisper_model='sm
 
     def _run():
         session_created = False
+        active_gpu = gpu
         deadline = time.monotonic() + max_hours * 3600.0
         incoming_root = RUNTIME / 'data' / 'colab-staging' / 'incoming'
         incoming_root.mkdir(parents=True, exist_ok=True)
@@ -485,10 +490,34 @@ def start_worker(gpu=DEFAULT_GPU, max_books=0, max_hours=12.0, whisper_model='sm
             except Exception:
                 pass
 
-            res = ops['new_session'](gpu)
-            if getattr(res, 'returncode', 0) != 0:
-                raise RuntimeError(f"Failed to start Colab {gpu}: {(getattr(res, 'stderr', '') or getattr(res, 'stdout', '')).strip()[:300]}")
-            session_created = True
+            try_gpus = [gpu] + (['L4'] if gpu in ('A100', 'H100') and runner_ops is None else [])
+            max_rounds = 4 if runner_ops is None else 1
+            last_alloc_err = ''
+            for rnd in range(max_rounds):
+                if _STOP_EVENT.is_set():
+                    break
+                for candidate_gpu in try_gpus:
+                    if _STOP_EVENT.is_set():
+                        break
+                    rnd_note = f' (attempt {rnd + 1}/{max_rounds})' if rnd > 0 else ''
+                    _set(gpu=candidate_gpu, last_message=f'Provisioning Colab Ultra {candidate_gpu} GPU{rnd_note}…')
+                    try:
+                        res = ops['new_session'](candidate_gpu)
+                        if getattr(res, 'returncode', 0) == 0:
+                            active_gpu = candidate_gpu
+                            session_created = True
+                            break
+                        last_alloc_err = (getattr(res, 'stderr', '') or getattr(res, 'stdout', '')).strip()[:260]
+                    except subprocess.TimeoutExpired:
+                        last_alloc_err = f'{candidate_gpu} allocation timed out (Google Colab pool busy)'
+                        logging.warning('Colab %s allocation timed out; trying fallback if available', candidate_gpu)
+                if session_created:
+                    break
+                if rnd + 1 < max_rounds and not _STOP_EVENT.is_set():
+                    _set(last_message=f'Google Colab GPU pool temporarily busy ({last_alloc_err[:80]}) — retrying in 60s…')
+                    _STOP_EVENT.wait(60.0)
+            if not session_created:
+                raise RuntimeError(f'Failed to start Colab {gpu}: {last_alloc_err}')
 
             _set(phase='setup', last_message='Uploading Booksmith worker & golden voice anchors…')
             with tempfile.NamedTemporaryFile(suffix='.tar.gz', delete=False) as tf:
@@ -523,7 +552,7 @@ def start_worker(gpu=DEFAULT_GPU, max_books=0, max_hours=12.0, whisper_model='sm
                 jid = job['id']
                 title = job['title']
                 _set(phase='synthesizing', current_job_id=jid, current_title=title,
-                     last_message=f'Synthesizing "{title}" on Colab {gpu}…')
+                     last_message=f'Synthesizing "{title}" on Colab {active_gpu}…')
                 _update_batch_job(jid, status='running', error=None)
 
                 try:
@@ -593,13 +622,22 @@ def start_worker(gpu=DEFAULT_GPU, max_books=0, max_hours=12.0, whisper_model='sm
                     except Exception:
                         pass
                 except Exception as exc:
-                    logging.warning('Colab runner book %s (%s) failed: %s', jid, title, exc)
-                    _update_batch_job(jid, status='failed', error=str(exc)[:400])
+                    msg = str(exc)
+                    logging.warning('Colab runner book %s (%s) failed: %s', jid, title, msg)
+                    is_disconnect = any(
+                        tok in msg.lower()
+                        for tok in ('connection was lost', 'session \'booksmith\' not found', 'websocket', 'broken pipe')
+                    )
+                    if is_disconnect:
+                        # Session dropped (or manually stopped) — leave book queued cleanly rather than failing it!
+                        _update_batch_job(jid, status='queued', error=None)
+                        raise RuntimeError(f'Colab session disconnected while synthesizing "{title}": {msg[:180]}')
+                    _update_batch_job(jid, status='failed', error=msg[:400])
                     fail_cnt += 1
                     consec_failures += 1
-                    _set(failed=fail_cnt, last_message=f'Failed "{title}": {str(exc)[:140]}')
+                    _set(failed=fail_cnt, last_message=f'Failed "{title}": {msg[:140]}')
                     if consec_failures >= 3:
-                        raise RuntimeError(f'Stopped after 3 consecutive failures (last: {exc})')
+                        raise RuntimeError(f'Stopped after 3 consecutive failures (last: {msg})')
         except Exception as exc:
             logging.exception('Colab Ultra runner stopped with error')
             _set(error=str(exc)[:300], last_message=f'Stopped: {str(exc)[:180]}')
