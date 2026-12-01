@@ -161,3 +161,94 @@ def test_colab_runner_api_routes(tmp_path, monkeypatch):
         st = client.get('/api/colab/runner')
         assert st.status_code == 200
         assert st.json()['running'] is False
+
+
+def test_colab_runner_parallel_workers_claim_distinct_books(tmp_path, monkeypatch):
+    _seed_runner_env(tmp_path, monkeypatch)
+    # Add a second queued book so 2 parallel workers each claim a distinct job
+    pkt2 = tmp_path / 'runtime' / 'data' / 'colab-staging' / 'queue' / 'job2' / 'packet.json.gz'
+    pkt2.parent.mkdir(parents=True, exist_ok=True)
+    pkt2.write_bytes(b'dummy-packet-gz-2')
+    now = time.time()
+    with store.db() as con:
+        con.execute(
+            '''INSERT INTO batch_jobs(
+                   id, book_id, edition_key, work_key, title, author, voice_id, genre_bucket,
+                   status, priority_score, packet_path, drive_bundle,
+                   chapters_done, chapters_total, audio_seconds, cu_estimate,
+                   qa_summary, error, created, updated
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+            (
+                'job2', 102, 'ek2', '102', 'Second Novel', 'John Author',
+                'qwen3-baritone-warm', 'general_fiction', 'queued', 85.0,
+                str(pkt2), 'gdrive:BooksmithBatch/queue/job2',
+                0, 4, 0.0, 0.0, '{}', None, now, now,
+            ),
+        )
+
+    ingested = []
+    stops = []
+
+    def _tar_for(jid):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode='w') as tf:
+            payload = json.dumps({'job_id': jid}).encode('utf-8')
+            info = tarfile.TarInfo('bundle-complete.json')
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+        tb = buf.getvalue()
+        return tb, hashlib.sha256(tb).hexdigest()
+
+    def fake_download(remote, local):
+        jid = 'job2' if 'job2' in remote else 'job1'
+        tb, sha = _tar_for(jid)
+        if remote.endswith('.manifest.json'):
+            local.write_text(json.dumps({'job_id': jid, 'parts': [f'{jid}.part000'], 'tar_bytes': len(tb), 'tar_sha256': sha}), encoding='utf-8')
+        else:
+            local.write_bytes(tb)
+        return SimpleNamespace(returncode=0, stdout='ok', stderr='')
+
+    def fake_exec(script, timeout=0, on_line=None):
+        if 'BOOKSMITH_BOOK_OK' in script and on_line:
+            jid = 'job2' if "'job2'" in script else 'job1'
+            on_line('BOOKSMITH_PROGRESS ' + json.dumps({
+                'job_id': jid, 'chapters_done': 2, 'chapters_total': 4,
+                'chapter_title': 'Midpoint', 'audio_seconds': 300.0, 'realtime_factor': 3.7,
+            }))
+        return 'ok'
+
+    def fake_ingest(bundle_dir):
+        jid = bundle_dir.name
+        ingested.append(jid)
+        with store.db() as con:
+            con.execute("UPDATE batch_jobs SET status='ready' WHERE id=?", (jid,))
+        return {'status': 'ready'}
+
+    started, _ = colab_runner.start_worker(
+        gpu='L4',
+        workers=2,
+        runner_ops={
+            'new_session': lambda g: SimpleNamespace(returncode=0, stdout='ok', stderr=''),
+            'upload': lambda local, remote: SimpleNamespace(returncode=0, stdout='ok', stderr=''),
+            'download': fake_download,
+            'exec_script': fake_exec,
+            'stop_session': lambda: (stops.append(True), SimpleNamespace(returncode=0, stdout='stopped', stderr=''))[1],
+            'ingest': fake_ingest,
+        },
+    )
+    assert started is True
+    for _ in range(80):
+        cur = colab_runner.status(quick=True)
+        if not cur['running']:
+            break
+        time.sleep(0.05)
+
+    cur = colab_runner.status(quick=True)
+    assert cur['running'] is False
+    assert cur['completed'] == 2
+    assert cur['failed'] == 0
+    assert sorted(ingested) == ['job1', 'job2']
+    assert len(stops) >= 2
+    with store.db() as con:
+        ch_map = dict(con.execute('SELECT id, chapters_done FROM batch_jobs').fetchall())
+    assert ch_map == {'job1': 2, 'job2': 2}

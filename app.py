@@ -635,6 +635,7 @@ def colab_stage(payload: BookRequest):
 class ColabRunnerStartRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     gpu: str = Field(default='A100', max_length=16)
+    workers: int = Field(default=3, ge=1, le=4)
     max_books: int = Field(default=0, ge=0, le=250)
     max_hours: float = Field(default=12.0, ge=0.5, le=22.0)
     whisper_model: str = Field(default='small.en', max_length=32)
@@ -683,6 +684,7 @@ def colab_runner_start(payload: ColabRunnerStartRequest):
     try:
         started, st = colab_runner.start_worker(
             gpu=payload.gpu,
+            workers=payload.workers,
             max_books=payload.max_books,
             max_hours=payload.max_hours,
             whisper_model=payload.whisper_model,
