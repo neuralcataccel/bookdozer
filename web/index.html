@@ -4,7 +4,7 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#111a19"><title>Booksmith — from shelf to speaker</title>
   <link rel="icon" href="/static/mark.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/style.css?v=8de98047a799">
-  <script src="/static/app.js?v=c72034e73dfd" defer></script><script src="/static/review.js?v=051d689f4326" defer></script><link rel="stylesheet" href="/static/review.css?v=1eb13ce27083">
+  <script src="/static/app.js?v=9bf7c43e493f" defer></script><script src="/static/review.js?v=051d689f4326" defer></script><link rel="stylesheet" href="/static/review.css?v=1eb13ce27083">
 </head>
 <body>
 <div class="app-shell">
@@ -112,7 +112,7 @@
       <div class="pagination"><button class="secondary" id="prev-page">← Previous</button><span id="page-label"></span><button class="secondary" id="next-page">Next →</button></div>
     </section>
     <section id="queue-view" class="view hidden"><div class="queue-header"><div class="eyebrow"><span class="tiny-line"></span> THE RECORDING ROOM</div><h1>Good stories take a little time.</h1><p>Follow each book from your shelves to Plex.</p></div><div class="queue-legend"><span><i class="status-dot"></i> Narration is generated locally, chapter by chapter.</span><span>Safe to close this page.</span></div><div id="queue-list" aria-live="polite"></div><div class="empty hidden" id="queue-empty"><span class="empty-book">▤</span><h3>Your next listen is waiting.</h3><p>Pick a book from the library to start a conversion.</p><button class="primary" data-view="library">Browse your library →</button></div></section>
-    <section id="auditions-view" class="view hidden"><div class="queue-header"><div class="eyebrow">THE LISTENING ROOM</div><h1>Find the voice you want to follow.</h1><p>The same short passage, several narrators. Listen for clarity, consistency and the amount of expression you enjoy.</p></div><blockquote class="audition-script" id="audition-script"></blockquote><div id="audition-list"></div><p class="field-help">Experimental samples do not change the narrator for queued books. Expressive-engine samples still need a longer listening test before full-book use.</p></section>
+    <section id="auditions-view" class="view hidden"><div class="queue-header"><div class="eyebrow">THE LISTENING ROOM</div><h1>Find the voice you want to follow.</h1><p>The same three matched passages across every active Booksmith narrator.</p></div><blockquote class="audition-script" id="audition-script"></blockquote><div id="audition-list"></div><p class="field-help">Showing only active voices available for new conversions. Changing a voice applies to new books only; existing editions stay untouched.</p></section>
     <footer>YOUR BOOKS. YOUR VOICE. YOUR PLEX.<span>Booksmith · proof of concept</span></footer>
   </main>
 </div>
