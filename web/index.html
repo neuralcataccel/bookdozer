@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#111a19"><title>Booksmith — from shelf to speaker</title>
-  <link rel="icon" href="/static/mark.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/style.css?v=b902b26c2250">
-  <script src="/static/app.js?v=ec60bdaeb9f7" defer></script><script src="/static/review.js?v=051d689f4326" defer></script><link rel="stylesheet" href="/static/review.css?v=1eb13ce27083">
+  <link rel="icon" href="/static/mark.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/style.css?v=69a6a5279327">
+  <script src="/static/app.js?v=55c58bc91158" defer></script><script src="/static/review.js?v=051d689f4326" defer></script><link rel="stylesheet" href="/static/review.css?v=1eb13ce27083">
 </head>
 <body>
 <div class="app-shell">
@@ -13,6 +13,7 @@
     <div class="workspace">YOUR LIBRARY</div>
     <nav aria-label="Main navigation">
       <button class="nav-item active" id="nav-library" data-view="library"><span aria-hidden="true">▤</span> Your library <span class="nav-count" id="nav-total">—</span></button>
+      <button class="nav-item" id="nav-basket" type="button"><span aria-hidden="true">★</span> WantToRead <span class="nav-count" id="nav-basket-count">—</span></button>
       <button class="nav-item" id="nav-queue" data-view="queue"><span aria-hidden="true">◷</span> Conversions <span class="nav-count" id="nav-queued">0</span></button>
       <button class="nav-item hidden" id="nav-auditions" data-view="auditions"><span aria-hidden="true">♫</span> Voice auditions</button>
     </nav>
@@ -107,6 +108,34 @@
         </div>
       </div>
       <div class="active-filters hidden" id="active-filters"></div>
+      <div class="basket-bar hidden" id="basket-bar" role="region" aria-label="Batch narration actions for WantToRead basket">
+        <div class="basket-bar-head">
+          <div>
+            <strong>★ WantToRead Audio Basket</strong>
+            <span id="basket-summary">Star books anywhere to collect them here (synced with Calibre).</span>
+          </div>
+          <label class="filter-toggle"><input type="checkbox" id="basket-skip-owned" checked> Skip already in Plex / owned</label>
+        </div>
+        <div class="basket-bar-controls">
+          <label class="toolbar-field"><span>Narrator</span>
+            <select id="basket-voice" aria-label="Narrator for batch">
+              <option value="auto">Auto-cast by genre (Recommended)</option>
+            </select>
+          </label>
+          <label class="toolbar-field"><span>Batch size</span>
+            <select id="basket-limit" aria-label="Maximum books per batch">
+              <option value="5">Up to 5 books</option>
+              <option value="10" selected>Up to 10 books</option>
+              <option value="25">Up to 25 books</option>
+              <option value="100">All matching</option>
+            </select>
+          </label>
+          <div class="basket-actions">
+            <button type="button" class="primary compact-btn" id="basket-colab-btn">☁ Send batch to Colab Ultra</button>
+            <button type="button" class="secondary compact-btn" id="basket-local-btn">▶ Queue batch on Local RTX</button>
+          </div>
+        </div>
+      </div>
       <div class="book-grid" id="book-grid" aria-live="polite"></div>
       <div class="empty hidden" id="library-empty"><h3>No books match these filters.</h3><p>Try clearing a filter, switching genres, or searching a broader term.</p><button type="button" class="secondary" id="clear-empty-filters">Reset all filters</button></div>
       <div class="pagination"><button class="secondary" id="prev-page">← Previous</button><span id="page-label"></span><button class="secondary" id="next-page">Next →</button></div>
@@ -118,7 +147,7 @@
 </div>
 <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
 <section class="drawer hidden" id="book-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
-  <div class="drawer-top"><span class="eyebrow">MAKE IT YOUR NEXT LISTEN</span><button class="icon-button" id="close-drawer" aria-label="Close book details">×</button></div>
+  <div class="drawer-top"><span class="eyebrow">MAKE IT YOUR NEXT LISTEN</span><div class="drawer-top-actions"><button type="button" class="star-drawer-btn" id="drawer-star-btn" aria-pressed="false" title="Add or remove from WantToRead basket (syncs with Calibre)">☆ WantToRead</button><button class="icon-button" id="close-drawer" aria-label="Close book details">×</button></div></div>
   <div class="selected-book"><div id="drawer-cover" class="selected-cover"></div><div><span class="book-format" id="drawer-format"></span><h2 id="drawer-title"></h2><p id="drawer-author"></p><span id="drawer-series"></span><div class="drawer-meta" id="drawer-meta"></div><div class="drawer-tags" id="drawer-tags"></div></div></div>
   <div class="drawer-settings" id="drawer-settings">
     <div id="unavailable" class="notice warning hidden"></div>

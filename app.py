@@ -447,11 +447,13 @@ def book_tags(
 
 @app.get('/api/books/facets')
 def book_facets(convertible: bool = True, dedupe: bool = True, hide_owned: bool = False):
+    import basket
     import ratings_enrich
     import ratings_sync
     data = catalogue.facets(available_only=convertible, dedupe=dedupe, hide_owned=hide_owned)
     data['enrich'] = ratings_enrich.background_status()
     data['sync'] = ratings_sync.background_status()
+    data['basket_batch'] = basket.colab_batch_status()
     return data
 
 
@@ -487,6 +489,63 @@ def enrich_ratings(limit: int = Query(600, ge=15, le=2000)):
 def sync_ratings(limit: int = Query(500, ge=1, le=5000), force: bool = False):
     import ratings_sync
     started, status = ratings_sync.start_background_sync(limit=limit, force=force)
+    return {'started': started, **status}
+
+
+class WantToReadRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    saved: bool | None = None
+
+
+class BasketBatchRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    voice: str = Field(default='auto', max_length=40)
+    limit: int = Field(default=10, ge=1, le=100)
+    skip_owned: bool = True
+    genre: str = Field(default='', max_length=40)
+    tags: list[str] = Field(default_factory=list, max_length=10)
+    query: str = Field(default='', max_length=200)
+
+
+@app.post('/api/books/{bid}/want_to_read')
+def toggle_book_want_to_read(bid: int, payload: WantToReadRequest | None = None):
+    import basket
+    saved = payload.saved if payload is not None else None
+    try:
+        return basket.toggle_want_to_read(bid, saved=saved)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@app.post('/api/basket/batch-local', status_code=202)
+def basket_batch_local(payload: BasketBatchRequest):
+    import basket
+    if payload.voice != 'auto' and payload.voice not in speech.QWEN3_VOICE_IDS:
+        raise HTTPException(422, 'Choose Auto-cast by genre or an active Qwen3 narrator.')
+    return basket.queue_local_batch(
+        voice=payload.voice,
+        limit=payload.limit,
+        skip_owned=payload.skip_owned,
+        genre=payload.genre,
+        tags=payload.tags,
+        query=payload.query,
+        wake_fn=worker.WAKE.set,
+    )
+
+
+@app.post('/api/basket/batch-colab', status_code=202)
+def basket_batch_colab(payload: BasketBatchRequest):
+    import basket
+    if payload.voice != 'auto' and payload.voice not in speech.QWEN3_VOICE_IDS:
+        raise HTTPException(422, 'Choose Auto-cast by genre or an active Qwen3 narrator.')
+    started, status = basket.start_colab_batch(
+        voice=payload.voice,
+        limit=payload.limit,
+        skip_owned=payload.skip_owned,
+        genre=payload.genre,
+        tags=payload.tags,
+        query=payload.query,
+    )
     return {'started': started, **status}
 
 

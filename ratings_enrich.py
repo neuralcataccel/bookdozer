@@ -147,21 +147,31 @@ def fetch_google_book(google_id=None, isbn=None, fetch_json=None):
     }
 
 
+def _title_tokens(s):
+    return {w for w in re.findall(r'[a-z0-9]+', (s or '').lower()) if len(w) >= 3 and w not in ('the', 'and', 'for', 'with', 'from')}
+
+
 def fetch_openlibrary_by_title(title, author='', fetch_json=None):
     """Fallback Open Library lookup by title + author for books without ISBNs."""
     t = (title or '').strip()
     if not t:
         return None
-    params = {'title': t, 'fields': 'key,ratings_average,ratings_count,number_of_pages_median', 'limit': 3}
+    params = {'title': t, 'fields': 'key,title,ratings_average,ratings_count,number_of_pages_median', 'limit': 3}
     a = (author or '').split(';')[0].split('&')[0].strip()
     if a:
         params['author'] = a
     url = OL_SEARCH_URL + '?' + urllib.parse.urlencode(params)
     data = (fetch_json or _http_get_json)(url)
     docs = data.get('docs') or []
+    wanted_tokens = _title_tokens(t)
     best = None
     best_cnt = -1
     for doc in docs:
+        doc_title = doc.get('title')
+        if doc_title:
+            doc_tokens = _title_tokens(doc_title)
+            if wanted_tokens and doc_tokens and not (wanted_tokens & doc_tokens):
+                continue
         avg = doc.get('ratings_average')
         cnt = int(doc.get('ratings_count') or 0)
         pages = doc.get('number_of_pages_median')
@@ -193,6 +203,30 @@ def _select_candidates(limit=500):
             ORDER BY b.id ASC
             LIMIT ?
         ''', (int(limit),)).fetchall()
+        # 2. Prioritize WantToRead / PriorityList basket + newest acquisitions so front-page shelves show ratings fast.
+        spotlight = con.execute('''
+            SELECT DISTINCT b.id, b.identifiers, b.title, b.author
+            FROM books b
+            LEFT JOIN book_ratings br ON br.book_id = b.id
+            WHERE br.book_id IS NULL
+              AND (b.supported = 1 OR b.supported IS NULL)
+              AND (
+                  coalesce(b.want_to_read, 0) > 0
+                  OR coalesce(b.priority_list, 0) > 0
+                  OR EXISTS(SELECT 1 FROM book_tags bt WHERE bt.book_id = b.id AND bt.tag_lower = 'tech leader books')
+              )
+            ORDER BY coalesce(b.want_to_read, 0) DESC, b.added DESC, b.id DESC
+            LIMIT ?
+        ''', (int(limit),)).fetchall()
+        recent_new = con.execute('''
+            SELECT b.id, b.identifiers, b.title, b.author
+            FROM books b
+            LEFT JOIN book_ratings br ON br.book_id = b.id
+            WHERE br.book_id IS NULL
+              AND (b.supported = 1 OR b.supported IS NULL)
+            ORDER BY b.added DESC, b.id DESC
+            LIMIT ?
+        ''', (min(int(limit), 180),)).fetchall()
         has_cp = con.execute('SELECT count(*) FROM catalog_priority').fetchone()[0] > 0
         if has_cp:
             rows = con.execute('''
@@ -218,7 +252,9 @@ def _select_candidates(limit=500):
             ''', (int(limit),)).fetchall()
     out = []
     seen = set()
-    for r in delivered:
+    for r in (*delivered, *spotlight, *recent_new):
+        if len(out) >= int(limit):
+            break
         bid = int(r['id'])
         if bid in seen:
             continue
@@ -308,13 +344,6 @@ def enrich_priority_books(limit=300, batch_size=15, delay_seconds=0.30, google_f
         to_save = []
         for c in chunk:
             hit = ol_map.get(c['isbn'])
-            if (hit is None or hit.get('rating_avg') is None) and c.get('delivered'):
-                try:
-                    thit = fetch_openlibrary_by_title(c.get('title'), c.get('author'), fetch_json=fetch_json)
-                    if thit and thit.get('rating_avg') is not None:
-                        hit = thit
-                except Exception:
-                    pass
             if (hit is None or hit.get('rating_avg') is None) and google_fallback and c['google_id']:
                 try:
                     gb = fetch_google_book(google_id=c['google_id'], fetch_json=fetch_json)
@@ -326,6 +355,13 @@ def enrich_priority_books(limit=300, batch_size=15, delay_seconds=0.30, google_f
                             'pages_median': (hit['pages_median'] if hit and hit.get('pages_median') else gb['pages_median']),
                             'work_key': gb['work_key'],
                         }
+                except Exception:
+                    pass
+            if (hit is None or hit.get('rating_avg') is None) and c.get('delivered'):
+                try:
+                    thit = fetch_openlibrary_by_title(c.get('title'), c.get('author'), fetch_json=fetch_json)
+                    if thit and thit.get('rating_avg') is not None:
+                        hit = thit
                 except Exception:
                     pass
             if hit:
