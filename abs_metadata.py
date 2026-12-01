@@ -120,6 +120,36 @@ def build_abs_metadata(manifest, book=None):
         if len(head) >= 4 and len(tail) >= 4:
             title, subtitle = head.strip(), tail.strip()
 
+    raw_rating = book.get('display_rating')
+    if raw_rating is None and book.get('rating'):
+        try:
+            cal_r = float(book['rating'])
+            if cal_r > 0:
+                raw_rating = cal_r / 2.0 if cal_r > 5.0 else cal_r
+        except (TypeError, ValueError):
+            raw_rating = None
+    rating_avg = None
+    abs_rating = None
+    if raw_rating is not None:
+        try:
+            rv = float(raw_rating)
+            if rv > 0:
+                rating_avg = round(min(5.0, rv), 2)
+                abs_rating = max(0.5, min(5.0, int(rating_avg * 2.0 + 0.5) / 2.0))
+        except (TypeError, ValueError):
+            rating_avg = None
+            abs_rating = None
+
+    rating_count = int(book.get('rating_count') or 0)
+    rating_source = book.get('rating_source') or None
+    description = (manifest.get('summary') or book.get('description') or '').strip()
+    if rating_avg is not None and 'Community rating:' not in description:
+        if rating_source and rating_source != 'calibre':
+            src_label = 'Open Library' if rating_source == 'openlibrary' else str(rating_source)
+            cnt_part = f' ({rating_count:,} ratings · {src_label})' if rating_count > 0 else f' ({src_label})'
+            rating_line = f'Community rating: {rating_avg:.2f}★{cnt_part}'
+            description = f'{description}\n\n{rating_line}'.strip() if description else rating_line
+
     return {
         'tags': tags[:20],
         'chapters': chapter_timings(manifest),
@@ -132,12 +162,13 @@ def build_abs_metadata(manifest, book=None):
         'publishedYear': _parse_year(book.get('pubdate')),
         'publishedDate': None,
         'publisher': book.get('publisher') or None,
-        'description': manifest.get('summary') or book.get('description') or '',
+        'description': description,
         'isbn': isbn or None,
         'asin': asin or None,
         'language': 'en',
         'explicit': False,
         'abridged': False,
+        'rating': abs_rating,
         'booksmith': {
             'schema': 1,
             'job_id': manifest.get('job_id'),
@@ -148,6 +179,9 @@ def build_abs_metadata(manifest, book=None):
             'style': options.get('style'),
             'pace': options.get('pace'),
             'audio_seconds': manifest.get('audio_seconds'),
+            'rating_avg': rating_avg,
+            'rating_count': rating_count,
+            'rating_source': rating_source,
         },
     }
 

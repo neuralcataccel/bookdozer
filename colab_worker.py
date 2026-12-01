@@ -814,6 +814,15 @@ def _build_abs_metadata_inline(manifest, book_meta):
     is_qwen3 = 'qwen3' in str(manifest.get('engine') or '').lower() or str(manifest['options'].get('voice', '')).startswith('qwen3:')
     vlabel = manifest['options'].get('speaker') or str(manifest['options'].get('voice', 'Ryan' if is_qwen3 else 'am_michael')).split(':', 1)[-1]
     narrator_str = f'Booksmith · {vlabel} (Qwen3-TTS 1.7B)' if is_qwen3 else f'Booksmith · {vlabel} (Kokoro AI)'
+    raw_r = book_meta.get('display_rating')
+    abs_rating = None
+    if raw_r is not None:
+        try:
+            rv = float(raw_r)
+            if rv > 0:
+                abs_rating = max(0.5, min(5.0, int(min(5.0, rv) * 2.0 + 0.5) / 2.0))
+        except (TypeError, ValueError):
+            abs_rating = None
     return {
         'tags': (book_meta.get('tags') or [])[:20],
         'chapters': chapters,
@@ -831,6 +840,7 @@ def _build_abs_metadata_inline(manifest, book_meta):
         'language': 'en',
         'explicit': False,
         'abridged': False,
+        'rating': abs_rating,
     }
 
 

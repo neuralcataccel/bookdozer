@@ -394,8 +394,96 @@ def status():
 
 
 @app.get('/api/books')
-def books(q: str = Query('', max_length=200), page: int = Query(1, ge=1, le=10000), convertible: bool = True):
-    return catalogue.search(q, page, convertible)
+def books(
+    q: str = Query('', max_length=200),
+    page: int = Query(1, ge=1, le=10000),
+    convertible: bool = True,
+    shelf: str = Query('all', max_length=32),
+    genre: str = Query('', max_length=40),
+    sort: str = Query('', max_length=24),
+    min_rating: float = Query(0.0, ge=0.0, le=5.0),
+    length: str = Query('', max_length=20),
+    era: str = Query('', max_length=20),
+    series: str = Query('', max_length=200),
+    tag: list[str] = Query(default=[]),
+    dedupe: bool = True,
+    hide_owned: bool = False,
+    blurb: bool = False,
+):
+    return catalogue.search(
+        q, page, convertible,
+        shelf=shelf, genre=genre, sort=sort, min_rating=min_rating,
+        length=length, era=era, series=series, tags=tag, dedupe=dedupe,
+        hide_owned=hide_owned, include_blurb=blurb,
+    )
+
+
+@app.get('/api/books/tags')
+def book_tags(
+    q: str = Query('', max_length=120),
+    tag: list[str] = Query(default=[]),
+    convertible: bool = True,
+    shelf: str = Query('all', max_length=32),
+    genre: str = Query('', max_length=40),
+    min_rating: float = Query(0.0, ge=0.0, le=5.0),
+    length: str = Query('', max_length=20),
+    era: str = Query('', max_length=20),
+    series: str = Query('', max_length=200),
+    dedupe: bool = True,
+    hide_owned: bool = False,
+    limit: int = Query(20, ge=5, le=50),
+):
+    return catalogue.tag_suggestions(
+        query=q, selected_tags=tag, available_only=convertible,
+        shelf=shelf, genre=genre, min_rating=min_rating,
+        length=length, era=era, series=series,
+        dedupe=dedupe, hide_owned=hide_owned, limit=limit,
+    )
+
+
+@app.get('/api/books/facets')
+def book_facets(convertible: bool = True, dedupe: bool = True, hide_owned: bool = False):
+    import ratings_enrich
+    import ratings_sync
+    data = catalogue.facets(available_only=convertible, dedupe=dedupe, hide_owned=hide_owned)
+    data['enrich'] = ratings_enrich.background_status()
+    data['sync'] = ratings_sync.background_status()
+    return data
+
+
+@app.get('/api/books/surprise')
+def book_surprise(
+    convertible: bool = True,
+    shelf: str = Query('all', max_length=32),
+    genre: str = Query('', max_length=40),
+    min_rating: float = Query(3.5, ge=0.0, le=5.0),
+    length: str = Query('', max_length=20),
+    era: str = Query('', max_length=20),
+    tag: list[str] = Query(default=[]),
+    dedupe: bool = True,
+    hide_owned: bool = True,
+):
+    pick = catalogue.surprise(
+        available_only=convertible, shelf=shelf, genre=genre,
+        min_rating=min_rating, length=length, era=era,
+        tags=tag, dedupe=dedupe, hide_owned=hide_owned,
+    )
+    if not pick:
+        raise HTTPException(404, 'No matching books found for these filters.')
+    return pick
+
+
+@app.post('/api/catalogue/enrich-ratings', status_code=202)
+def enrich_ratings(limit: int = Query(600, ge=15, le=2000)):
+    import ratings_enrich
+    return ratings_enrich.start_background_enrich(limit=limit)
+
+
+@app.post('/api/catalogue/sync-ratings', status_code=202)
+def sync_ratings(limit: int = Query(500, ge=1, le=5000), force: bool = False):
+    import ratings_sync
+    started, status = ratings_sync.start_background_sync(limit=limit, force=force)
+    return {'started': started, **status}
 
 
 @app.get('/api/books/{bid}')

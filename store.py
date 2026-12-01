@@ -109,6 +109,25 @@ def init():
             qa_summary TEXT, error TEXT, created REAL NOT NULL, updated REAL NOT NULL
         );
         CREATE INDEX IF NOT EXISTS batch_jobs_status ON batch_jobs(status, priority_score DESC);
+        CREATE TABLE IF NOT EXISTS book_ratings(
+            book_id INTEGER PRIMARY KEY,
+            source TEXT NOT NULL,
+            rating_avg REAL,
+            rating_count INTEGER NOT NULL DEFAULT 0,
+            pages_median INTEGER,
+            work_key TEXT,
+            fetched_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS book_ratings_score ON book_ratings(rating_avg DESC, rating_count DESC);
+        CREATE TABLE IF NOT EXISTS book_tags(
+            book_id INTEGER NOT NULL,
+            tag TEXT NOT NULL,
+            tag_lower TEXT NOT NULL,
+            PRIMARY KEY(book_id, tag_lower)
+        );
+        CREATE INDEX IF NOT EXISTS book_tags_lower ON book_tags(tag_lower, book_id);
+        CREATE INDEX IF NOT EXISTS catalog_priority_genre ON catalog_priority(status, genre_bucket, score DESC);
+        CREATE INDEX IF NOT EXISTS catalog_priority_owned ON catalog_priority(already_owned_audio, status);
         ''')
         existing_cols = {r[1] for r in con.execute('PRAGMA table_info(books)')}
         for col, ddl in [
@@ -123,6 +142,16 @@ def init():
         ]:
             if col not in existing_cols:
                 con.execute(f'ALTER TABLE books ADD COLUMN {col} {ddl}')
+        con.execute('CREATE INDEX IF NOT EXISTS books_rating ON books(rating DESC, id DESC)')
+        con.execute('CREATE INDEX IF NOT EXISTS books_pubdate ON books(pubdate)')
+        con.execute('CREATE INDEX IF NOT EXISTS books_series ON books(series, series_index)')
+        br_cols = {r[1] for r in con.execute('PRAGMA table_info(book_ratings)')}
+        for col, ddl in [
+            ('calibre_synced_rating', 'REAL'),
+            ('calibre_synced_at', 'REAL'),
+        ]:
+            if col not in br_cols:
+                con.execute(f'ALTER TABLE book_ratings ADD COLUMN {col} {ddl}')
         con.execute("INSERT OR IGNORE INTO meta VALUES ('csrf',?)", (secrets.token_urlsafe(32),))
         con.execute("INSERT OR IGNORE INTO meta VALUES ('auto_quality_since',?)", (str(time.time()),))
 

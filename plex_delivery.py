@@ -104,7 +104,27 @@ def confirm_import(job):
     album = server.fetchItem(int(album_id))
     # Only edit the newly generated album. Leave existing narration and library preferences alone.
     album.editTitle(manifest['album_title'])
-    album.editSummary(manifest['summary'])
+    summary = manifest['summary']
+    rating_5 = None
+    try:
+        import catalogue
+        cid = manifest.get('calibre_id') or job.get('book_id')
+        b = catalogue.get(int(cid)) if cid else None
+        if b and b.get('display_rating'):
+            rating_5 = float(b['display_rating'])
+            if b.get('rating_source') in {'openlibrary', 'google'} and 'Community rating:' not in summary:
+                src_name = 'Open Library' if b['rating_source'] == 'openlibrary' else 'Google Books'
+                cnt = int(b.get('rating_count') or 0)
+                note = f"Community rating: {rating_5:.2f}★ ({cnt:,} ratings · {src_name})" if cnt else f"Community rating: {rating_5:.2f}★ ({src_name})"
+                summary = (summary.rstrip() + '\n\n' + note).strip()
+    except Exception:
+        logging.debug('Optional rating lookup skipped during Plex confirm_import', exc_info=True)
+    album.editSummary(summary)
+    if rating_5 is not None and 0.5 <= rating_5 <= 5.0:
+        try:
+            album.rate(round(rating_5 * 2.0, 1))
+        except Exception:
+            logging.warning('Could not set Plex album rating for %s', album_id, exc_info=True)
     cover = output / 'cover.jpg'
     if cover.is_file():
         album.uploadPoster(filepath=str(cover))

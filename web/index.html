@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#111a19"><title>Booksmith — from shelf to speaker</title>
-  <link rel="icon" href="/static/mark.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/style.css?v=08f05ba0618b">
-  <script src="/static/app.js?v=45defa3625dd" defer></script><script src="/static/review.js?v=051d689f4326" defer></script><link rel="stylesheet" href="/static/review.css?v=1eb13ce27083">
+  <link rel="icon" href="/static/mark.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/style.css?v=8de98047a799">
+  <script src="/static/app.js?v=c72034e73dfd" defer></script><script src="/static/review.js?v=051d689f4326" defer></script><link rel="stylesheet" href="/static/review.css?v=1eb13ce27083">
 </head>
 <body>
 <div class="app-shell">
@@ -24,11 +24,91 @@
     <section id="library-view" class="view">
       <div class="hero"><div><div class="eyebrow"><span class="tiny-line"></span> FROM SHELF TO SPEAKER</div><h1>A good book.<br>A whole new way to hear it.</h1><p>Your Calibre collection, ready for its next chapter.</p></div><div class="hero-art" aria-hidden="true"><div class="book-spine spine-one">STORIES</div><div class="book-spine spine-two">AFTER HOURS</div><div class="book-spine spine-three">ONE MORE CHAPTER</div><div class="sound-rings"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div></div>
       <div class="stat-row"><div><strong id="stat-books">—</strong><span>books on your shelves</span></div><div><strong id="stat-supported">—</strong><span>ready to convert</span></div><div><strong id="stat-ready">0</strong><span>delivered to Plex</span></div><div class="stat-last"><span class="status-dot"></span><span id="narrator-state">Your narrator is ready</span></div></div>
-      <div class="library-tools"><div><h2>Find your next listen</h2><p id="results-label">Loading your collection…</p></div><button class="text-button" id="refresh-catalogue">↻ Refresh shelves</button></div>
+      <div class="library-tools">
+        <div><h2>Find your next listen</h2><p id="results-label">Loading your collection…</p></div>
+        <div class="library-actions">
+          <button class="secondary compact-btn" id="surprise-btn" type="button" title="Pick a random high-rated unread book matching your filters">✦ Surprise me</button>
+          <div class="view-toggle" role="group" aria-label="Catalog layout">
+            <button type="button" class="view-btn active" id="view-grid-btn" data-layout="grid" aria-pressed="true" title="Cover grid">⊞ Grid</button>
+            <button type="button" class="view-btn" id="view-detail-btn" data-layout="detail" aria-pressed="false" title="Detailed editorial list">☰ Details</button>
+          </div>
+          <button class="text-button" id="refresh-catalogue" type="button">↻ Refresh shelves</button>
+        </div>
+      </div>
+      <div class="shelf-bar" id="shelf-tabs" role="tablist" aria-label="Quick shelves">
+        <button type="button" class="shelf-tab active" data-shelf="all" role="tab" aria-selected="true">All books <span class="tab-count" id="shelf-count-all"></span></button>
+        <button type="button" class="shelf-tab" data-shelf="want_to_read" role="tab" aria-selected="false">★ WantToRead <span class="tab-count" id="shelf-count-want_to_read"></span></button>
+        <button type="button" class="shelf-tab" data-shelf="top_rated" role="tab" aria-selected="false">Top rated <span class="tab-count" id="shelf-count-top_rated"></span></button>
+        <button type="button" class="shelf-tab" data-shelf="unheard_gems" role="tab" aria-selected="false">Unheard gems <span class="tab-count" id="shelf-count-unheard_gems"></span></button>
+        <button type="button" class="shelf-tab" data-shelf="in_plex" role="tab" aria-selected="false">In Plex <span class="tab-count" id="shelf-count-in_plex"></span></button>
+      </div>
+      <div class="genre-bar" id="genre-pills" aria-label="Filter by genre"></div>
       <form class="searchbox" id="search-form"><span aria-hidden="true">⌕</span><input id="search-input" type="search" autocomplete="off" placeholder="Search titles, authors, or a series…" aria-label="Search Calibre books"><kbd>/</kbd></form>
-      <div class="filter-row"><label class="filter-toggle"><input type="checkbox" id="convertible-only" checked> Show supported formats</label><span class="format-note">EPUB · MOBI · AZW3 · TXT</span></div>
+      <div class="catalog-toolbar" id="catalog-toolbar">
+        <div class="toolbar-selects">
+          <label class="toolbar-field"><span>Sort</span>
+            <select id="sort-select" aria-label="Sort books">
+              <option value="">Smart default</option>
+              <option value="rating">Highest rated</option>
+              <option value="popular">Most reviewed</option>
+              <option value="recent">Recently added</option>
+              <option value="priority">Priority picks</option>
+              <option value="newest">Newest published</option>
+              <option value="oldest">Oldest published</option>
+              <option value="shortest">Shortest listen</option>
+              <option value="longest">Longest listen</option>
+              <option value="title">Title A–Z</option>
+              <option value="author">Author A–Z</option>
+              <option value="series">Series order</option>
+            </select>
+          </label>
+          <label class="toolbar-field"><span>Rating</span>
+            <select id="rating-select" aria-label="Minimum rating">
+              <option value="0">Any rating</option>
+              <option value="4.5">4.5★ &amp; up</option>
+              <option value="4">4.0★ &amp; up</option>
+              <option value="3.5">3.5★ &amp; up</option>
+              <option value="0.5">Rated only</option>
+            </select>
+          </label>
+          <label class="toolbar-field"><span>Length</span>
+            <select id="length-select" aria-label="Listen length">
+              <option value="">Any length</option>
+              <option value="short">Short (&lt;5h)</option>
+              <option value="medium">Medium (5–12h)</option>
+              <option value="long">Long (12–20h)</option>
+              <option value="epic">Epic (20h+)</option>
+            </select>
+          </label>
+          <label class="toolbar-field"><span>Era</span>
+            <select id="era-select" aria-label="Publication era">
+              <option value="">Any era</option>
+              <option value="2020s">2020s</option>
+              <option value="2010s">2010s</option>
+              <option value="2000s">2000s</option>
+              <option value="1990s">1990s</option>
+              <option value="classic">Classic (&lt;1990)</option>
+            </select>
+          </label>
+          <div class="toolbar-field tag-picker" id="tag-picker">
+            <span>Tags</span>
+            <div class="tag-input-wrap">
+              <input id="tag-input" type="search" autocomplete="off" placeholder="Type to filter tags…" aria-label="Filter by Calibre tag" aria-autocomplete="list" aria-controls="tag-dropdown" aria-expanded="false">
+              <div class="tag-dropdown hidden" id="tag-dropdown" role="listbox" aria-label="Matching tags"></div>
+            </div>
+          </div>
+        </div>
+        <div class="toolbar-toggles">
+          <label class="filter-toggle"><input type="checkbox" id="hide-owned"> Hide owned audio</label>
+          <label class="filter-toggle"><input type="checkbox" id="raw-editions"> Show duplicates</label>
+          <label class="filter-toggle"><input type="checkbox" id="convertible-only" checked> Supported formats</label>
+          <button type="button" class="text-button enrich-btn" id="enrich-ratings-btn" title="Fetch more Open Library community ratings &amp; page counts in the background">★ Fetch community ratings</button>
+          <button type="button" class="text-button sync-ratings-btn" id="sync-ratings-btn" title="Push cached community ratings to Calibre (with automatic backup), Audiobookshelf metadata.json, and Plex">↑ Sync ratings</button>
+        </div>
+      </div>
+      <div class="active-filters hidden" id="active-filters"></div>
       <div class="book-grid" id="book-grid" aria-live="polite"></div>
-      <div class="empty hidden" id="library-empty"><h3>No books on this shelf.</h3><p>Try a shorter title, an author, or a series name.</p></div>
+      <div class="empty hidden" id="library-empty"><h3>No books match these filters.</h3><p>Try clearing a filter, switching genres, or searching a broader term.</p><button type="button" class="secondary" id="clear-empty-filters">Reset all filters</button></div>
       <div class="pagination"><button class="secondary" id="prev-page">← Previous</button><span id="page-label"></span><button class="secondary" id="next-page">Next →</button></div>
     </section>
     <section id="queue-view" class="view hidden"><div class="queue-header"><div class="eyebrow"><span class="tiny-line"></span> THE RECORDING ROOM</div><h1>Good stories take a little time.</h1><p>Follow each book from your shelves to Plex.</p></div><div class="queue-legend"><span><i class="status-dot"></i> Narration is generated locally, chapter by chapter.</span><span>Safe to close this page.</span></div><div id="queue-list" aria-live="polite"></div><div class="empty hidden" id="queue-empty"><span class="empty-book">▤</span><h3>Your next listen is waiting.</h3><p>Pick a book from the library to start a conversion.</p><button class="primary" data-view="library">Browse your library →</button></div></section>
@@ -39,7 +119,7 @@
 <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
 <section class="drawer hidden" id="book-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
   <div class="drawer-top"><span class="eyebrow">MAKE IT YOUR NEXT LISTEN</span><button class="icon-button" id="close-drawer" aria-label="Close book details">×</button></div>
-  <div class="selected-book"><div id="drawer-cover" class="selected-cover"></div><div><span class="book-format" id="drawer-format"></span><h2 id="drawer-title"></h2><p id="drawer-author"></p><span id="drawer-series"></span></div></div>
+  <div class="selected-book"><div id="drawer-cover" class="selected-cover"></div><div><span class="book-format" id="drawer-format"></span><h2 id="drawer-title"></h2><p id="drawer-author"></p><span id="drawer-series"></span><div class="drawer-meta" id="drawer-meta"></div><div class="drawer-tags" id="drawer-tags"></div></div></div>
   <div class="drawer-settings" id="drawer-settings">
     <div id="unavailable" class="notice warning hidden"></div>
     <div class="main-option"><label class="option-label" for="reading-profile"><span>01</span> Reading profile</label><select id="reading-profile"><option value="">Custom settings</option></select></div>
