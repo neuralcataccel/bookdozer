@@ -147,7 +147,10 @@ class Options(BaseModel):
                 result['profile']={k:saved[k] for k in ('id','revision','name')}
         except ValueError as exc:
             raise HTTPException(422,str(exc)) from exc
-        result['_engine']=speech.default_engine()
+        result['_engine']=speech.default_engine(self.voice)
+        if self.voice in speech.QWEN3_VOICE_IDS:
+            result['tts_engine']='qwen3'
+            result['speaker']=speech.voice_info(self.voice)['name']
         return result
 
 
@@ -355,7 +358,7 @@ def home():
 
 @app.get('/api/config')
 def config():
-    return {'name': 'Booksmith', 'csrf': store.meta('csrf'), 'voices': speech.ORDINARY_VOICES, 'default_voice': speech.DEFAULT_VOICE, 'styles': speech.STYLES, 'engine': speech.engine_label(), 'library': plex_delivery.status()['library'], 'capabilities': {'expressive_style': False,'chapter_repair':True,'contextual_pauses':bool(CONFIG.get('contextual_pauses',False)),'auditions':True,'context_pronunciation':True,'context_languages':['en-us'],'hosted_checks_available':jev_client.available(), 'supported_formats': list(catalogue.SUPPORTED)}}
+    return {'name': 'Booksmith', 'csrf': store.meta('csrf'), 'voices': speech.WEB_VOICES, 'default_voice': speech.WEB_DEFAULT_VOICE, 'styles': speech.STYLES, 'engine': speech.engine_label(), 'library': plex_delivery.status()['library'], 'capabilities': {'expressive_style': False,'chapter_repair':True,'contextual_pauses':bool(CONFIG.get('contextual_pauses',False)),'auditions':True,'context_pronunciation':True,'context_languages':['en-us'],'hosted_checks_available':jev_client.available(), 'supported_formats': list(catalogue.SUPPORTED)}}
 
 
 @app.get('/api/auditions')
@@ -390,7 +393,8 @@ def status():
         ready = con.execute("SELECT count(*) FROM jobs WHERE kind='book' AND status='ready'").fetchone()[0]
         row = con.execute("SELECT audio_seconds,synthesis_seconds FROM jobs WHERE kind='book' AND status='ready' AND synthesis_seconds>0 ORDER BY updated DESC LIMIT 1").fetchone()
     speed = round(row['audio_seconds'] / row['synthesis_seconds'], 1) if row else None
-    return {'catalogue': catalogue.counts(), 'queue': queued, 'ready': ready, 'worker_alive': bool(worker.THREAD and worker.THREAD.is_alive()), 'engine_ready': all((MODELS / f).is_file() for f in ['kokoro-v1.0.onnx', 'voices-v1.0.bin']), 'measured_speed': speed, 'plex': plex_delivery.status(), 'catalog_synced': store.meta('catalog_synced')}
+    import qwen3_local
+    return {'catalogue': catalogue.counts(), 'queue': queued, 'ready': ready, 'worker_alive': bool(worker.THREAD and worker.THREAD.is_alive()), 'engine_ready': qwen3_local.available() or all((MODELS / f).is_file() for f in ['kokoro-v1.0.onnx', 'voices-v1.0.bin']), 'measured_speed': speed, 'plex': plex_delivery.status(), 'catalog_synced': store.meta('catalog_synced')}
 
 
 @app.get('/api/books')
@@ -537,9 +541,10 @@ def convert(payload: BookRequest):
             if payload.chapter>=len(ex['chapters']):raise ValueError('The selected chapter does not exist.')
             options['chapter']=payload.chapter
             b={**b,'title':b['title']+' — '+ex['chapters'][payload.chapter]['title']}
-        options=annotations.attach(options,b,payload.use_reviewed_pronunciations)
-        import context_pauses
-        options=context_pauses.attach(options,payload.contextual_pauses and CONFIG.get('contextual_pauses',False),mode='batched')
+        if not speech.is_qwen3(options):
+            options=annotations.attach(options,b,payload.use_reviewed_pronunciations)
+            import context_pauses
+            options=context_pauses.attach(options,payload.contextual_pauses and CONFIG.get('contextual_pauses',False),mode='batched')
         key = speech.cache_key(payload.book_id, options, options['source_sha256'])
         result = store.create_job('book', b, options, key)
     except ValueError as exc:
@@ -560,7 +565,8 @@ def preview(payload: PreviewRequest):
             options=profiles.resolve(options,b)
             options['_preview_book']=payload.book_id
             if payload.chapter is not None:options['chapter']=payload.chapter
-            options=annotations.attach(options,b,payload.use_reviewed_pronunciations)
+            if not speech.is_qwen3(options):
+                options=annotations.attach(options,b,payload.use_reviewed_pronunciations)
         key = speech.cache_key(None, options, options.get('source_sha256',speech.PREVIEW_TEXT))
     except ValueError as exc:
         raise HTTPException(400,str(exc)) from exc

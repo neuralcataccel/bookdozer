@@ -15,7 +15,19 @@ from speech_engines import NATIVE_RUNTIME, native_descriptor
 DEFAULT_VOICE = 'am_michael'
 APPROVED_ORDINARY_VOICES = ('am_michael', 'am_echo', 'am_onyx', 'am_liam')
 
+QWEN3_VOICES = [
+    {'id': 'qwen3-baritone-warm', 'name': 'Warm Studio Baritone', 'description': '46yo grounded Audible-style baritone · Qwen3-TTS 1.7B', 'lang': 'en-us', 'engine': 'qwen3'},
+    {'id': 'qwen3-baritone-deep', 'name': 'Deep Bass-Baritone', 'description': '52yo resonant bass-baritone · Dark Fantasy & Thriller', 'lang': 'en-us', 'engine': 'qwen3'},
+    {'id': 'qwen3-baritone-crisp', 'name': 'Crisp Broadcast Baritone', 'description': '44yo crisp documentary baritone · Sci-Fi & Non-Fiction', 'lang': 'en-us', 'engine': 'qwen3'},
+    {'id': 'qwen3-baritone-classic', 'name': 'Distinguished Classic Baritone', 'description': '58yo mellow literary baritone · Classics & History', 'lang': 'en-us', 'engine': 'qwen3'},
+    {'id': 'qwen3-aiden-baritone', 'name': 'Aiden (Baritone)', 'description': 'Rich calm American baritone alternate · Qwen3-TTS 1.7B', 'lang': 'en-us', 'engine': 'qwen3'},
+]
+QWEN3_VOICE_IDS = frozenset(v['id'] for v in QWEN3_VOICES)
+WEB_VOICES = QWEN3_VOICES
+WEB_DEFAULT_VOICE = 'qwen3-baritone-warm'
+
 VOICES = [
+    *QWEN3_VOICES,
     {'id': 'af_heart', 'name': 'Heart', 'description': 'American · feminine · warm', 'lang': 'en-us'},
     {'id': 'af_bella', 'name': 'Bella', 'description': 'American · feminine · bright', 'lang': 'en-us'},
     {'id': 'af_sarah', 'name': 'Sarah', 'description': 'American · feminine · clear', 'lang': 'en-us'},
@@ -50,7 +62,24 @@ def cpu_descriptor():
     return {'runtime':ENGINE_VERSION,'model':CONFIG['model_sha256'],'voices':CONFIG['voices_sha256']}
 
 
+def is_qwen3(options):
+    if not options:
+        return False
+    if str(options.get('voice') or '') in QWEN3_VOICE_IDS:
+        return True
+    if options.get('tts_engine') == 'qwen3':
+        return True
+    rt = str((options.get('_engine') or {}).get('runtime') or '')
+    return rt.startswith('qwen3-tts-')
+
+
 def engine_descriptor(options=None):
+    if is_qwen3(options):
+        selected = (options or {}).get('_engine')
+        if selected and str(selected.get('runtime', '')).startswith('qwen3-tts-'):
+            return dict(selected)
+        import qwen3_local
+        return qwen3_local.descriptor((options or {}).get('voice'))
     selected=(options or {}).get('_engine') or cpu_descriptor()
     native=native_descriptor(CONFIG['model_sha256'],CONFIG['voices_sha256'])
     if selected not in (cpu_descriptor(),native):
@@ -62,7 +91,10 @@ def is_native(options):
     return (options.get('_engine') or {}).get('runtime')==NATIVE_RUNTIME
 
 
-def default_engine():
+def default_engine(voice=None):
+    if voice and str(voice) in QWEN3_VOICE_IDS:
+        import qwen3_local
+        return qwen3_local.descriptor(voice)
     if CONFIG.get('speech_backend')=='native_cuda':
         import native_speech
         if native_speech.available():return native_descriptor(CONFIG['model_sha256'],CONFIG['voices_sha256'])
@@ -70,10 +102,16 @@ def default_engine():
 
 
 def engine_label():
+    import qwen3_local
+    if qwen3_local.available():
+        return 'Qwen3-TTS 1.7B · local RTX GPU'
     return 'Kokoro · local GPU preferred' if CONFIG.get('speech_backend')=='native_cuda' else 'Kokoro · local CPU'
 
 
 def capabilities(options=None):
+    if is_qwen3(options):
+        return {'id': 'qwen3', 'runtime': engine_descriptor(options)['runtime'], 'sample_rate': 24000,
+                'direction': True, 'cloning': True, 'pace': False, 'pronunciation': 'respelling'}
     return {'id': 'kokoro', 'runtime': engine_descriptor(options)['runtime'], 'sample_rate': 24000,
             'direction': False, 'cloning': False, 'pace': True, 'pronunciation': 'respelling'}
 
@@ -81,6 +119,16 @@ def capabilities(options=None):
 def profile_snapshot(options):
     # A JSON snapshot is saved with the plan; callers cannot mutate it by editing options.
     engine=engine_descriptor(options)
+    if is_qwen3(options):
+        result = {'schema': 1, 'engine': capabilities(options), 'model': engine['model'],
+                  'voice': dict(voice_info(options['voice'])), 'style': dict(style_info(options['style'])),
+                  'pace': options['pace'], 'effective_speed': effective_speed(options),
+                  'pause_policy': 'paragraph' if options.get('pause_mode')=='paragraph' else 'legacy_chunk',
+                  'skip_notes': options['skip_notes'], 'skip_frontmatter': options['skip_frontmatter'],
+                  'renderer': engine}
+        for key in ('paragraph_pause','chapter_pause','pronunciations','profile','_dictionaries'):
+            if key in options:result[key]=options[key]
+        return result
     result = {'schema': 1, 'engine': capabilities(options), 'model_sha256': engine['model'],
             'voices_sha256': CONFIG['voices_sha256'], 'voice': dict(voice_info(options['voice'])),
             'style': dict(style_info(options['style'])), 'pace': options['pace'],
@@ -110,8 +158,11 @@ def effective_speed(options):
 
 def cache_key(bid, options, source_stamp='', extraction_version=EXTRACTOR_VERSION):
     audio_options={k:v for k,v in options.items() if k not in {'_engine','_dictionaries','_profile_pronunciations','profile','_annotation_provenance'}}
-    value = {'book': bid, 'options': audio_options, 'engine': ENGINE_VERSION, 'model': CONFIG['model_sha256'], 'voices': CONFIG['voices_sha256'], 'source': source_stamp, 'extractor': extraction_version}
     engine=engine_descriptor(options)
+    if is_qwen3(options):
+        value = {'book': bid, 'options': audio_options, 'engine': engine['runtime'], 'model': engine['model'], 'renderer': engine, 'source': source_stamp, 'extractor': extraction_version}
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+    value = {'book': bid, 'options': audio_options, 'engine': ENGINE_VERSION, 'model': CONFIG['model_sha256'], 'voices': CONFIG['voices_sha256'], 'source': source_stamp, 'extractor': extraction_version}
     if is_native(options):value.update(engine=engine['runtime'],model=engine['model'],renderer=engine)
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
@@ -134,6 +185,11 @@ def load():
 
 
 def generate(text, options, path):
+    if is_qwen3(options):
+        import qwen3_local
+        remapped, _, _ = pronunciation.remap(text, options.get('pronunciations', []), [])
+        pause = options.get('_pause_seconds', style_info(options.get('style', 'natural'))['pause'])
+        return qwen3_local.render(remapped, options, path, pause_seconds=pause)
     import numpy as np
     import soundfile as sf
     start = time.perf_counter()
