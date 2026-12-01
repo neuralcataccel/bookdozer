@@ -151,6 +151,7 @@ def ingest_bundle(bundle_dir, dry_run=False, allow_flagged=False, skip_plex=Fals
             for _ in range(12):
                 time.sleep(2.5)
                 confirmed = plex_delivery.confirm_import({
+                    'id': job_id,
                     'output_path': str(final),
                     'book_id': manifest.get('calibre_id') or 0,
                 })
