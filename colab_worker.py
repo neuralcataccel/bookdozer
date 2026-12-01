@@ -310,6 +310,12 @@ class Qwen3CudaEngine:
         self.torch_version = torch.__version__
         self.cuda_version = str(torch.version.cuda or 'none')
         if device.startswith('cuda'):
+            try:
+                torch.backends.cuda.matmul.allow_tf32 = True
+                torch.backends.cudnn.allow_tf32 = True
+                torch.set_float32_matmul_precision('high')
+            except Exception:
+                pass
             self.gpu_name = torch.cuda.get_device_name(0)
             use_bf16 = bool(torch.cuda.is_bf16_supported())
             self.dtype = torch.bfloat16 if use_bf16 else torch.float16
@@ -320,11 +326,21 @@ class Qwen3CudaEngine:
             self.precision = 'float32'
 
         load_kwargs = {'device_map': device, 'dtype': self.dtype}
-        if device.startswith('cuda') and importlib.util.find_spec('flash_attn') is not None:
-            load_kwargs['attn_implementation'] = 'flash_attention_2'
+        if device.startswith('cuda'):
+            if importlib.util.find_spec('flash_attn') is not None:
+                load_kwargs['attn_implementation'] = 'flash_attention_2'
+            else:
+                load_kwargs['attn_implementation'] = 'sdpa'
 
-        print(f'Loading {self.model_id} on {self.gpu_name} ({self.precision}, batch_size={self.batch_size})...', flush=True)
-        self.model = Qwen3TTSModel.from_pretrained(self.model_id, **load_kwargs)
+        print(f"Loading {self.model_id} on {self.gpu_name} ({self.precision}, attn={load_kwargs.get('attn_implementation', 'default')}, batch_size={self.batch_size})...", flush=True)
+        try:
+            self.model = Qwen3TTSModel.from_pretrained(self.model_id, **load_kwargs)
+        except Exception:
+            if 'attn_implementation' in load_kwargs:
+                load_kwargs.pop('attn_implementation', None)
+                self.model = Qwen3TTSModel.from_pretrained(self.model_id, **load_kwargs)
+            else:
+                raise
         self.lock = threading.Lock()
         self.sr = RATE
 
@@ -882,6 +898,24 @@ def process_packet(packet_path, work_root, done_root, engine, workers=4,
     started = time.perf_counter()
     print(f"Starting {packet['title']} ({job_id}, engine={packet.get('tts_engine', 'kokoro')}, speaker={packet.get('voice_name')}, chapters={len(chapters)})", flush=True)
 
+    def _emit_progress(meta):
+        done_n = len(chapter_metas)
+        tot_audio = sum(m.get('audio_seconds', 0.0) for m in chapter_metas.values())
+        tot_synth = sum(m.get('synthesis_seconds', 0.0) for m in chapter_metas.values())
+        rtf = round(tot_audio / tot_synth, 2) if tot_synth > 0 else 0.0
+        print(
+            'BOOKSMITH_PROGRESS ' + json.dumps({
+                'job_id': job_id,
+                'chapters_done': done_n,
+                'chapters_total': len(chapters),
+                'chapter_title': meta.get('title', ''),
+                'audio_seconds': round(tot_audio, 1),
+                'synthesis_seconds': round(tot_synth, 1),
+                'realtime_factor': rtf,
+            }),
+            flush=True,
+        )
+
     # For Qwen3, GPU parallelism comes from batched segment inference inside each chapter
     # (one 1.7B model instance avoids duplicating 4 GB VRAM per worker).
     effective_workers = 1 if is_qwen3 else workers
@@ -890,6 +924,7 @@ def process_packet(packet_path, work_root, done_root, engine, workers=4,
             meta, resumed = _synthesize_chapter(chapters[idx], plan_chapters[idx], packet, engine, 0, bundle_dir, cover_bytes, engine_desc)
             chapter_metas[meta['number']] = meta
             resumed_count += int(resumed)
+            _emit_progress(meta)
     else:
         with ThreadPoolExecutor(max_workers=effective_workers) as pool:
             futs = {
@@ -900,6 +935,7 @@ def process_packet(packet_path, work_root, done_root, engine, workers=4,
                 meta, resumed = fut.result()
                 chapter_metas[meta['number']] = meta
                 resumed_count += int(resumed)
+                _emit_progress(meta)
 
     if len(chapter_metas) < len(chapters):
         return {

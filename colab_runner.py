@@ -32,8 +32,8 @@ import store
 from settings import CONFIG, ROOT, RUNTIME
 
 SESSION_NAME = 'booksmith'
-ALLOWED_GPUS = ('L4', 'A100', 'T4', 'H100')
-DEFAULT_GPU = 'L4'
+ALLOWED_GPUS = ('A100', 'L4', 'T4', 'H100')
+DEFAULT_GPU = 'A100'
 
 _LOCK = threading.Lock()
 _STOP_EVENT = threading.Event()
@@ -70,7 +70,7 @@ for sub in ('code', 'voices', 'queue', 'work', 'done', 'models', 'out'):
 assert torch.cuda.is_available(), 'Colab session has no CUDA GPU attached!'
 gpu_name = torch.cuda.get_device_name(0)
 vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-auto_bs = 12 if vram_gb >= 70 else (8 if vram_gb >= 38 else (4 if vram_gb >= 20 else 2))
+auto_bs = 28 if vram_gb >= 70 else (20 if vram_gb >= 38 else (12 if vram_gb >= 20 else 6))
 
 if importlib.util.find_spec('qwen_tts') is None or importlib.util.find_spec('mutagen') is None or importlib.util.find_spec('faster_whisper') is None:
     subprocess.run(
@@ -108,7 +108,7 @@ for d in (queue_dir, work_dir, done_dir, models_dir, voices_dir, out_dir, hf_cac
     d.mkdir(parents=True, exist_ok=True)
 
 vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-auto_bs = 12 if vram_gb >= 70 else (8 if vram_gb >= 38 else (4 if vram_gb >= 20 else 2))
+auto_bs = 28 if vram_gb >= 70 else (20 if vram_gb >= 38 else (12 if vram_gb >= 20 else 6))
 
 # Move uploaded packet from /content into queue_dir/<job_id>/packet.json.gz
 for p in list(queue_dir.iterdir()):
@@ -344,16 +344,47 @@ def _ensure_local_packet(job):
     raise FileNotFoundError(f"Could not locate packet.json.gz locally or on Drive for job {job['id']}")
 
 
-def _exec_remote_script(script_text, timeout=7200):
+def _exec_remote_script(script_text, timeout=7200, on_line=None):
+    cli = colab_cli_path()
+    if not cli:
+        raise RuntimeError('google-colab-cli is not installed.')
     with tempfile.NamedTemporaryFile('w', suffix='.py', delete=False, encoding='utf-8') as tf:
         tf.write(script_text)
         tmp_path = Path(tf.name)
     try:
-        res = _run_cli(['exec', '-s', SESSION_NAME, '--timeout', '0', '-f', str(tmp_path)], timeout=timeout)
-        if res.returncode != 0:
-            err = (res.stderr or res.stdout or f'exit {res.returncode}').strip()
-            raise RuntimeError(err[-400:])
-        return res.stdout
+        cmd = [cli, 'exec', '-s', SESSION_NAME, '--timeout', '0', '-f', str(tmp_path)]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            bufsize=1,
+            env=_cli_env(),
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        lines = []
+        started = time.monotonic()
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            line = raw.rstrip('\r\n')
+            lines.append(line)
+            if len(lines) > 200:
+                lines = lines[-200:]
+            if on_line:
+                try:
+                    on_line(line)
+                except Exception:
+                    pass
+            if timeout and (time.monotonic() - started) > timeout:
+                proc.kill()
+                raise TimeoutError(f'Colab remote script timed out after {timeout}s')
+        rc = proc.wait(timeout=30)
+        out = '\n'.join(lines)
+        if rc != 0:
+            raise RuntimeError((out or f'exit {rc}').strip()[-400:])
+        return out
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -501,7 +532,28 @@ def start_worker(gpu=DEFAULT_GPU, max_books=0, max_hours=12.0, whisper_model='sm
                     if getattr(up_pkt, 'returncode', 0) != 0:
                         raise RuntimeError(f"Packet upload failed: {(getattr(up_pkt, 'stderr', '') or getattr(up_pkt, 'stdout', '')).strip()[:200]}")
 
-                    ops['exec_script'](_remote_run_one_script(jid, whisper_model=whisper_model), timeout=7200)
+                    def _on_progress_line(line):
+                        idx = line.find('BOOKSMITH_PROGRESS ')
+                        if idx < 0:
+                            return
+                        try:
+                            info = json.loads(line[idx + len('BOOKSMITH_PROGRESS '):].strip())
+                        except ValueError:
+                            return
+                        cdone = int(info.get('chapters_done') or 0)
+                        ctot = int(info.get('chapters_total') or 0)
+                        asec = float(info.get('audio_seconds') or 0.0)
+                        rtf = float(info.get('realtime_factor') or 0.0)
+                        ctitle = str(info.get('chapter_title') or '')
+                        _update_batch_job(jid, chapters_done=cdone, audio_seconds=asec)
+                        speed_txt = f' · {rtf:.1f}× RT' if rtf > 0 else ''
+                        ch_txt = f' ({ctitle[:32]})' if ctitle else ''
+                        _set(last_message=f'"{title}" — Ch {cdone}/{ctot}{ch_txt}{speed_txt}')
+
+                    try:
+                        ops['exec_script'](_remote_run_one_script(jid, whisper_model=whisper_model), timeout=7200, on_line=_on_progress_line)
+                    except TypeError:
+                        ops['exec_script'](_remote_run_one_script(jid, whisper_model=whisper_model), timeout=7200)
 
                     _set(phase='ingesting', last_message=f'Downloading & delivering "{title}" to Plex + ABS…')
                     manifest_local = incoming_root / f'{jid}.manifest.json'

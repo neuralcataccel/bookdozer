@@ -82,8 +82,14 @@ def test_colab_runner_end_to_end_and_auto_stop(tmp_path, monkeypatch):
             local.write_bytes(tar_bytes)
         return SimpleNamespace(returncode=0, stdout='ok', stderr='')
 
-    def fake_exec(script, timeout=0):
-        events.append(('exec', 'setup' if 'BOOKSMITH_SETUP_OK' in script else ('clean' if 'BOOKSMITH_CLEAN_OK' in script else 'run_one')))
+    def fake_exec(script, timeout=0, on_line=None):
+        kind = 'setup' if 'BOOKSMITH_SETUP_OK' in script else ('clean' if 'BOOKSMITH_CLEAN_OK' in script else 'run_one')
+        events.append(('exec', kind))
+        if kind == 'run_one' and on_line:
+            on_line('BOOKSMITH_PROGRESS ' + json.dumps({
+                'job_id': 'job1', 'chapters_done': 3, 'chapters_total': 5,
+                'chapter_title': 'Chapter 3', 'audio_seconds': 620.0, 'realtime_factor': 8.5,
+            }))
         return 'ok'
 
     def fake_stop():

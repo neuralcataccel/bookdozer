@@ -634,7 +634,7 @@ def colab_stage(payload: BookRequest):
 
 class ColabRunnerStartRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    gpu: str = Field(default='L4', max_length=16)
+    gpu: str = Field(default='A100', max_length=16)
     max_books: int = Field(default=0, ge=0, le=250)
     max_hours: float = Field(default=12.0, ge=0.5, le=22.0)
     whisper_model: str = Field(default='small.en', max_length=32)
@@ -651,7 +651,7 @@ def colab_queue():
     with store.db() as con:
         rows = con.execute(
             "SELECT id AS job_id, book_id, title, author, voice_id AS voice, genre_bucket, status, "
-            "chapters_done, chapters_total AS total_chapters, drive_bundle, error, created, updated "
+            "chapters_done, chapters_total AS total_chapters, audio_seconds, drive_bundle, error, created, updated "
             "FROM batch_jobs WHERE status IN ('queued','running','awaiting_plex','failed') "
             "ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'awaiting_plex' THEN 2 ELSE 3 END, "
             "updated DESC LIMIT 250"
