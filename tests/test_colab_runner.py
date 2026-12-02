@@ -250,3 +250,19 @@ def test_colab_runner_parallel_workers_claim_distinct_books(tmp_path, monkeypatc
     with store.db() as con:
         ch_map = dict(con.execute('SELECT id, chapters_done FROM batch_jobs').fetchall())
     assert ch_map == {'job1': 2, 'job2': 2}
+
+
+def test_auth_accepts_token_file_when_no_keyring(tmp_path, monkeypatch):
+    import subprocess as sp
+    from types import SimpleNamespace
+    (tmp_path / 'python').write_text('', encoding='utf-8')
+    token = tmp_path / 'token.json'
+    monkeypatch.setattr(colab_runner, 'colab_cli_path', lambda: str(tmp_path / 'colab'))
+    monkeypatch.setattr(colab_runner, '_token_file', lambda: token)
+    monkeypatch.setattr(sp, 'run', lambda *a, **k: SimpleNamespace(returncode=0, stdout='{"has_token": false}'))
+    usage = SimpleNamespace(returncode=0, stdout='Warning: Could not read the OAuth token from the OS keyring\nCurrent balance: 12.5 compute units\n')
+    monkeypatch.setattr(colab_runner, '_run_cli', lambda args, timeout=0: usage)
+    assert colab_runner.check_auth(force=True)['authenticated'] is False  # no keyring token, no file
+    token.write_text('{}', encoding='utf-8')
+    auth = colab_runner.check_auth(force=True)
+    assert auth['authenticated'] is True and auth['usage'] == 'Current balance: 12.5 compute units'

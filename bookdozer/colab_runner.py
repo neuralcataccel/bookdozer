@@ -254,6 +254,11 @@ def _run_cli(args, timeout=120, extra_env=None):
     )
 
 
+def _token_file():
+    """google-colab-cli's file credential (used when no OS keyring is available)."""
+    return Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'colab-cli' / 'token.json'
+
+
 def check_auth(force=False):
     """Non-blocking check whether google-colab-cli already holds a stored OAuth token."""
     now = time.time()
@@ -285,11 +290,15 @@ def check_auth(force=False):
 
     account = ''
     usage_text = ''
-    if has_token:
+    # Containers have no OS keyring; there the CLI signs in from its token file instead.
+    token_file = has_token or _token_file().is_file()
+    if token_file:
         try:
             u = _run_cli(['usage'], timeout=12)
             if u.returncode == 0:
-                usage_text = ' '.join(ln.strip() for ln in u.stdout.splitlines() if ln.strip())[:180]
+                usage_text = ' '.join(ln.strip() for ln in u.stdout.splitlines()
+                                      if ln.strip() and not ln.startswith('Warning:'))[:180]
+                has_token = has_token or 'balance' in u.stdout.lower()
         except Exception:
             pass
     _AUTH_CACHE.update(checked_at=now, authenticated=has_token, account=account, usage=usage_text)
