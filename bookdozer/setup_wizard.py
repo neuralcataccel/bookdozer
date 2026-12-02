@@ -132,6 +132,12 @@ def save(values, username=None, password=None):
     if not _writable(target):
         raise PermissionError(f'{target} is read-only (managed outside Bookdozer).')
     saved = json.loads(target.read_text(encoding='utf-8')) if target.is_file() else {}
+    for secret, url_key in (('plex_token', 'plex_url'), ('abs_token', 'abs_url')):
+        # A stored token belongs to the server it was saved for: never forward it to a new address.
+        if url_key in values and not values.get(secret):
+            new_url = str(values.get(url_key) or '').rstrip('/')
+            if new_url != str(saved.get(url_key) or CONFIG.get(url_key) or '').rstrip('/'):
+                saved.pop(secret, None)
     for key in FIELDS:
         if key not in values:
             continue

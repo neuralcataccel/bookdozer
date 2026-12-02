@@ -17,7 +17,8 @@ x-bookdozer: &bookdozer
     # BOOKDOZER_LIBRARY_TYPE: calibre        # or "folder"
     # BOOKDOZER_DELIVERY: folder             # or "audiobookshelf" / "plex"
     BOOKDOZER_PASSWORD: ${BOOKDOZER_PASSWORD:-}
-    # Host names you browse to (DNS-rebinding protection). "*" accepts any; keep a password set if you use it.
+    # Host names you browse to (DNS-rebinding protection). IP addresses always work.
+    # "*" accepts any name, but only once BOOKDOZER_PASSWORD is set.
     BOOKDOZER_ALLOWED_HOSTS: ${BOOKDOZER_ALLOWED_HOSTS:-*}
     # Owner of files written to the volumes.
     PUID: ${PUID:-1000}

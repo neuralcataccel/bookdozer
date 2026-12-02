@@ -40,3 +40,11 @@ def test_api_rejects_repeated_page_instead_of_looping_forever():
     </MediaContainer>''')
     with pytest.raises(RuntimeError, match='offset'):
         plex_delivery.indexed_tracks('L:/Books/Novel', server, page_size=1)
+
+
+def test_path_style_follows_each_path_not_the_host(monkeypatch):
+    monkeypatch.setitem(plex_delivery.CONFIG, 'plex_output_root', '/media/audiobooks')
+    assert plex_delivery.normalized('L:/Books/Novel/') == plex_delivery.normalized(r'l:\books\NOVEL')
+    assert plex_delivery.normalized('/Media/A/') == '/Media/A'
+    assert plex_delivery.join('L:/Books', 'a.mp3') == 'L:/Books' + chr(92) + 'a.mp3'
+    assert plex_delivery.join('/media/a', 'x.mp3') == '/media/a/x.mp3'

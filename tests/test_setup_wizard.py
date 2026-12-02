@@ -48,3 +48,16 @@ def test_stored_tokens_are_only_sent_to_their_saved_server(monkeypatch):
     monkeypatch.setattr(setup_wizard.requests, 'get', lambda *a, **k: seen.append(k) or (_ for _ in ()).throw(RuntimeError('x')))
     result = setup_wizard.test('abs', {'abs_url': 'http://attacker.example'})
     assert result['ok'] is False and not seen
+
+
+def test_changing_a_server_address_drops_its_stored_token(tmp_path, monkeypatch):
+    target = tmp_path / 'config.json'
+    target.write_text(json.dumps({'plex_url': 'http://plex:32400', 'plex_token': 'plex-secret',
+                                  'abs_url': 'http://abs', 'abs_token': 'abs-secret'}), encoding='utf-8')
+    monkeypatch.setattr(setup_wizard, 'target_file', lambda: target)
+    setup_wizard.save({'plex_url': 'http://plex:32400/', 'plex_token': '', 'abs_url': 'http://elsewhere.example', 'abs_token': ''})
+    saved = json.loads(target.read_text(encoding='utf-8'))
+    assert saved['plex_token'] == 'plex-secret'  # same server: token kept
+    assert 'abs_token' not in saved and saved['abs_url'] == 'http://elsewhere.example'
+    setup_wizard.save({'abs_url': 'http://other.example', 'abs_token': 'new-token'})
+    assert json.loads(target.read_text(encoding='utf-8'))['abs_token'] == 'new-token'

@@ -183,6 +183,9 @@ def test_host_allowlist_accepts_ip_literals_and_configured_names(monkeypatch):
     assert app.host_allowed('books.lan') and app.host_allowed('192.168.1.20') and app.host_allowed('[::1]')
     assert not app.host_allowed('evil.example') and not app.host_allowed(None)
     monkeypatch.setattr(app, 'HOSTS', {'*'})
+    monkeypatch.setattr(app.AUTH, 'enabled', False)
+    assert not app.host_allowed('anything.example') and app.host_allowed('10.1.2.3')
+    monkeypatch.setattr(app.AUTH, 'enabled', True)
     assert app.host_allowed('anything.example')
 
 

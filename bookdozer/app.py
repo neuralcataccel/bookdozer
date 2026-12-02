@@ -54,11 +54,12 @@ PROXY_PEERS = set(CONFIG.get('trusted_proxy_peers',[]))
 def host_allowed(hostname):
     """Named hosts must be listed in allowed_hosts (DNS-rebinding protection); IP literals are accepted.
 
-    "*" accepts any host name; use it only with a login configured (BOOKDOZER_PASSWORD).
+    "*" accepts any host name, but only while a login is configured (BOOKDOZER_PASSWORD): without one,
+    any web page could rebind its own name to this server and drive the app.
     """
     if not hostname:
         return False
-    if '*' in HOSTS or hostname in HOSTS or ('[' + hostname + ']') in HOSTS:
+    if ('*' in HOSTS and AUTH.enabled) or hostname in HOSTS or ('[' + hostname + ']') in HOSTS:
         return True
     try:
         ipaddress.ip_address(hostname.strip('[]'))
@@ -80,7 +81,7 @@ async def private_network(request: Request, call_next):
     hostname = urlsplit('http://' + host).hostname
     public = hostname == PUBLIC_HOST
     if not public and not host_allowed(hostname):
-        return JSONResponse({'detail': 'Unrecognized host name. Add it to allowed_hosts (BOOKDOZER_ALLOWED_HOSTS), or use the IP address.'}, status_code=400)
+        return JSONResponse({'detail': 'Unrecognized host name. Add it to allowed_hosts (BOOKDOZER_ALLOWED_HOSTS), use the IP address, or set a password (BOOKDOZER_PASSWORD) to allow any name with "*".'}, status_code=400)
     if public:
         if not AUTH.enabled or request.client.host not in PROXY_PEERS or not AUTH.gateway_valid(request.headers.get('x-bookdozer-gateway') or request.headers.get('x-booksmith-gateway', '')):
             return JSONResponse({'detail': 'Use the protected Bookdozer address.'}, status_code=403)

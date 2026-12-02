@@ -13,12 +13,15 @@ def enabled():
 
 
 def plex_token():
-    """Token from config/BOOKDOZER_PLEX_TOKEN, else (Windows) the local server's registry entry. Never persisted."""
+    """Token from config/BOOKDOZER_PLEX_TOKEN, else (Windows, local plex_url only) the local server's registry entry. Never persisted."""
     token = CONFIG.get('plex_token')
     if token:
         return token
+    from urllib.parse import urlsplit
+    if urlsplit(CONFIG.get('plex_url') or '').hostname not in {'localhost', '127.0.0.1', '::1'}:
+        raise RuntimeError('Set plex_token (or BOOKDOZER_PLEX_TOKEN) to deliver to Plex.')
     try:
-        import winreg
+        import winreg  # the local server's own token, only ever sent back to that local server
     except ImportError:
         raise RuntimeError('Set plex_token (or BOOKDOZER_PLEX_TOKEN) to deliver to Plex.') from None
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Software\Plex, Inc.\Plex Media Server') as key:
@@ -30,19 +33,25 @@ def connect():
     return PlexServer(CONFIG['plex_url'], plex_token(), timeout=12)
 
 
+def _is_windows_path(path):
+    text = str(path or '')
+    return '\\' in text or (len(text) > 1 and text[1] == ':') or text.startswith('//')
+
+
 def _windows_paths():
     """Plex reports paths in its own OS's form; infer it from plex_output_root."""
-    root = str(CONFIG.get('plex_output_root') or '')
-    return '\\' in root or (len(root) > 1 and root[1] == ':') or root.startswith('//')
+    return _is_windows_path(CONFIG.get('plex_output_root'))
 
 
-def _sep():
-    return '\\' if _windows_paths() else '/'
+def _sep(path=None):
+    windows = _is_windows_path(path) if path is not None else _windows_paths()
+    return '\\' if windows else '/'
 
 
 def normalized(path):
+    """Comparable form of a Plex path: Windows-style paths compare case-insensitively with backslashes."""
     text = str(path)
-    if _windows_paths():
+    if _is_windows_path(text):
         return text.replace('/', '\\').rstrip('\\').casefold()
     return text.rstrip('/')
 
@@ -66,7 +75,7 @@ def ensure_location():
 
 
 def join(folder, name):
-    return str(folder).rstrip('/\\') + _sep() + name
+    return str(folder).rstrip('/\\') + _sep(folder) + name
 
 
 def plex_path(relative):
@@ -77,7 +86,7 @@ def plex_path(relative):
 def indexed_tracks(folder, server=None, page_size=250):
     """Find exact media-part paths through Plex's paginated, section-scoped API."""
     server = server or connect()
-    prefix = normalized(folder) + _sep()
+    prefix = normalized(folder) + _sep(folder)
     rows, start = [], 0
     while True:
         params = urlencode({'type': 10, 'includeMedia': 1,
