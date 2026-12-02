@@ -4,9 +4,9 @@ import json
 
 import pytest
 
-import extract
-import reading_plan
-import speech
+from bookdozer import extract
+from bookdozer import reading_plan
+from bookdozer import speech
 from test_chapters import make_book
 
 

@@ -2,11 +2,9 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-import context_pauses as cp
-import reading_plan
-import rule_pauses
-
-
+from bookdozer import context_pauses as cp
+from bookdozer import reading_plan
+from bookdozer import rule_pauses
 def test_batched_policy_packs_paragraph_into_single_jev_call_and_skips_sufficient_commas(tmp_path, monkeypatch):
     root = tmp_path / 'job' / 'audio-v7' / 'chapter-0001'
     root.mkdir(parents=True)

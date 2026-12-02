@@ -1,61 +1,161 @@
-# Booksmith
+<p align="center"><img src="bookdozer/web/mark.svg" width="72" alt=""></p>
 
-Choose an ebook in Calibre. Pick a narrator. Listen to the finished audiobook in Plex.
+<h1 align="center">Bookdozer</h1>
 
-Booksmith is an early Windows-first application for turning DRM-free ebooks into local, chaptered audiobooks. Its focus is the whole path: a searchable library, reproducible narration settings, contextual pronunciation and timing, resumable conversions, quality checks, reviewed repairs and verified Plex delivery.
+<p align="center"><b>Turn your DRM-free ebook library into chaptered, tagged audiobooks with local neural narration.</b><br>
+Browse your Calibre library (or any folder of EPUBs), pick a narrator, and get <code>.m4b</code> + chapter MP3s in Audiobookshelf, Plex, or a plain folder.</p>
 
-## What it does
+<p align="center">
+<a href="https://neuralcataccel.github.io/bookdozer/"><b>Website</b></a> ·
+<a href="https://neuralcataccel.github.io/bookdozer/listen/"><b>Listen to samples</b></a> ·
+<a href="#quick-start">Quick start</a> ·
+<a href="#features">Features</a> ·
+<a href="docs/configuration.md">Configuration</a> ·
+<a href="docs/colab.md">Colab GPU batches</a>
+</p>
 
-- **Visual Discovery Catalog & Multi-Tag Filtering (`catalogue.py`, `catalog_rank.py`):** Browse large Calibre libraries effortlessly with instant quick shelves (`All books`, `WantToRead`, `Top rated`, `Unheard gems`, `In Plex`), genre pills, 11 sort modes (including Bayesian community rating and clamped publication-year sorting), rating/length/era filters, co-occurring multi-tag AND typeahead search, Grid & Editorial Details views, and `Surprise me`.
-- **High-Liquidity Community Ratings & 3-Way Sync (`ratings_enrich.py`, `ratings_sync.py`):** Fetches high-liquidity community ratings from **Goodreads (primary)** and the **Audible catalog API (fallback)** with strict title/author matching and knockoff rejection, while preserving Open Library median page counts for listen-length estimates. Displays fractional 5-star ratings across Grid, Details, and Book Drawer views, and safely syncs ratings back to **Calibre** (via official `calibredb set_metadata` over the Content Server after an automatic SQLite online backup), **Audiobookshelf** (`metadata.json` native half-star float), and **Plex** (via official `plexapi` `album.rate()` + summary notes).
-- **Calibre-Synced WantToRead Audio Basket (`basket.py`):** One-click starring on every Grid card, Details card, and Book Drawer synchronizes bidirectionally with Calibre's custom `#want_to_read` shelf and gathers books into a dedicated sidebar basket with one-click batch submission to either **Colab GPU** or **Local GPU** (supporting genre auto-casting or manual narrator override).
-- **Qwen3-TTS 1.7B Mature American Baritone Pipeline (`$0` API fees, Apache 2.0):** Design bespoke narrator voices with `Qwen3-TTS-12Hz-1.7B-VoiceDesign` (`Booksmith_Qwen3_Baritone_Audition.ipynb`), pin golden 10-second reference anchors by SHA-256, and synthesize full-length novels with `Qwen3-TTS-12Hz-1.7B-Base` (`create_voice_clone_prompt` + length-bucketed batched `generate_voice_clone` with PyTorch SDPA + TF32). Runs both **locally on consumer NVIDIA GPUs** (`qwen3_local.py`, `qwen3_local_server.py` with automatic 180s idle VRAM unload) and in **Colab GPUs**.
-- **Automated Headless Parallel Google Colab Runner (`colab_runner.py`, `colab_worker.py`, `colab_ingest.py`):** Integrates Google's official `google-colab-cli` directly into the Conversions tab—launching **1–4 concurrent Colab GPUs** (`A100` with automatic `L4` fallback + 503 retry backoff), streaming live per-chapter progress bars and `× RT` speed, downloading chunked SHA-256-verified bundles, auto-delivering finished books straight into NAS + Plex + Audiobookshelf, and automatically terminating every Colab VM on completion or stop so zero Compute Units burn idle.
-- **Read-only Calibre search, deduplication & genre-consistent voice casting:** EPUB/TXT extraction directly, plus MOBI/AZW3 through a configured Calibre container. `catalog_rank.py` deduplicates editions, runs audio-suitability preflight, and assigns consistent genre-matched baritone narrators across multi-book series (`voice_casting.py`).
-- **Saved reading profiles, dictionaries & batched contextual pauses (`schema: 5`):** Book/series pronunciation dictionaries plus optional hosted decision-model pronunciation and paragraph-batched contextual timing plus `$0` deterministic rule pauses (`rule_pauses.py`). Legacy Kokoro ONNX/PyTorch narration remains retained for existing editions and tests.
-- **Dual Plex + Audiobookshelf packaging & Whisper QA:** Clean-title folders, numbered ID3-tagged MP3s, cover art, Audiobookshelf `metadata.json`, optional chaptered `.m4b` (`abs_metadata.py`), checksummed staging, Plex API import verification & rating sync, sampled `faster-whisper` QA, and single-chapter repair with a listening approval gate.
+<p align="center"><img src="docs/assets/bookdozer-demo.gif" alt="Bookdozer demo: browsing the catalog, searching by tag and author, opening a book, previewing a narrator and queueing an audiobook" width="880"></p>
 
-The tight timing profile uses total-gap targets around 150 ms for clause separation, 300 ms for conversational beats, 650 ms for reflection and 1.1 seconds for a scene reset. It preserves naturally longer pauses. Models annotate source boundaries; they never rewrite the book. Single-narrator speech is implemented; multi-character casting remains future work.
+## Why
 
-## Start locally
+Commercial narration costs $50–$150 per book. Most open-source ebook-to-audio scripts stop at "one EPUB in, one long MP3 out". Bookdozer is the whole loop for a home library:
 
-This is a source release, not a turnkey installer. Python 3.12, ffmpeg, a readable Calibre library and an existing Plex Media Server are required. Windows is currently required by the service lock, scheduled task and Plex credential discovery. Linux/macOS support is not established.
+**library → pick → narrate → check → deliver → listen**
 
-1. Create a virtual environment and install `requirements.lock`. For tests, also install pytest and httpx.
-2. Edit the supplied generic `config.json`: set your own runtime, Calibre, output/staging and Plex-visible paths. Staging must be outside every Plex library and on the same filesystem as the final destination. All example paths are placeholders.
-3. Run `python download_models.py` to fetch and verify the pinned model and voice artifacts. Weights are not included in this repository.
-4. With Plex running under your account, run `python configure_plex.py`. It creates or validates a dedicated **Booksmith** music library with local metadata and track offsets. Inspect the configured target first; do not point it at an unrelated media library.
-5. Run `python run.py` from the project environment and open `http://127.0.0.1:8787`.
+It runs on your own hardware. Ordinary narration makes no cloud calls and costs no API fees.
 
-The example binds only to loopback. No credentials, public route or hosted-provider account is supplied. Keep it local until authentication and network/proxy settings are configured for your deployment. Authentication uses a private runtime `data/access.json`; deployment-specific reverse proxy provisioning is intentionally outside this release. Never commit that file, provider connections, Plex tokens, private configuration, books or generated media.
+- **Good narration.** Choose between two engines. [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) runs fast on CPU. [Qwen3-TTS 1.7B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) needs an NVIDIA GPU or Google Colab and clones a fixed narrator voice, so every book in a series sounds the same.
+- **Built for big libraries.**
+  - It indexes tens of thousands of Calibre books, collapses duplicate editions and flags books you already own as audio.
+  - It ranks what to narrate first from your reading lists, ratings and popularity.
+  - It can drain that queue on 1–4 Google Colab GPUs while you sleep.
+- **Audiobooks, not one long MP3.** Each book is split into real chapters using the EPUB table of contents. You get ID3-tagged chapter MP3s, a chaptered `.m4b`, a cover, and an Audiobookshelf `metadata.json`. Publishing is atomic and every file is checksum-verified.
+- **Checked before you hear it.** Local Whisper transcription samples each finished book and flags missing endings or garbled passages. You can repair one chapter without re-rendering the whole book.
 
-`setup.ps1` combines dependency/model/Plex/startup setup after configuration. Startup is currently tied to a signed-in Windows user. `launch.ps1` checks/starts the service; `stop.ps1` disables its watchdog and preserves progress. The public configuration uses CPU narration. The optional CUDA service is experimental, has a pinned model/runtime identity and strict local authentication, and requires separately provisioned artifacts and private connection files. Its current resource guard also assumes Frigate; adapt that integration before using GPU mode on a different stack. Do not assume benchmarks from another machine describe yours.
+## Listen
 
-## Optional hosted Jev annotation
+The same public-domain passage, read by each engine. The [website](https://neuralcataccel.github.io/bookdozer/listen/) plays them inline.
 
-Speech generation is local. Contextual pronunciation and timing may send ebook passages to a hosted decision model when you explicitly configure and enable those features.
+| Engine | Narrator | Sample |
+|---|---|---|
+| Kokoro-82M (CPU) | Michael | [▶ kokoro-michael.mp3](https://raw.githubusercontent.com/neuralcataccel/bookdozer/main/docs/audio/kokoro-michael.mp3) |
+| Qwen3-TTS 1.7B (GPU) | Warm Studio Baritone | [▶ qwen3-baritone-warm.mp3](https://raw.githubusercontent.com/neuralcataccel/bookdozer/main/docs/audio/qwen3-baritone-warm.mp3) |
+| Qwen3-TTS 1.7B (GPU) | Deep Bass-Baritone | [▶ qwen3-baritone-deep.mp3](https://raw.githubusercontent.com/neuralcataccel/bookdozer/main/docs/audio/qwen3-baritone-deep.mp3) |
 
-- Point `jev_connection_file` at a private JSON connection file containing `{"headers":{"Authorization":"Bearer YOUR_OWN_KEY"}}`, using the headers required by your route. Keep the real file outside Git.
-- Set `jev_url` to your compatible Jev decision endpoint. The implementation uses a typed `/Jev/decide` interface, not a generic chat-completions prompt.
-- Set `contextual_pauses:true` to enable two-level timing for new conversions; users can disable it per book. The public example leaves it off and contains no working provider URL or credentials.
-- `jev_monthly_limit_usd` and `jev_owner_limit_usd` bound recorded Jev usage. Monthly accounting uses UTC, with reservations before send and no automatic retry after uncertain billing. This does not meter unrelated accounts or providers. Provider failures and oversized/unaligned paragraphs retain baseline timing with an explicit receipt.
+## Quick start
 
-In a small original six-passage experiment, 29 sentence decisions plus nine paragraph decisions cost about $0.0019. Paragraph review revised three boundary plans. That is exploratory evidence, not a whole-book cost or quality guarantee. Human listening remains the deciding test.
+### Docker (recommended)
 
-## Tests and limits
+```bash
+git clone https://github.com/neuralcataccel/bookdozer && cd bookdozer
+mkdir -p books audiobooks data          # put some .epub files in ./books
+BOOKDOZER_PASSWORD=choose-one docker compose up -d
+```
 
-Run `python -m pytest tests -q`. The current release is verified with **233 automated tests** covering extraction/source coverage, visual catalog discovery, Goodreads/Audible ratings enrichment & 3-way sync, Calibre-synced basket & batch queuing, local Qwen3-TTS GPU & parallel Colab runner lifecycle, edition identity, resumable caches, privacy boundaries, timing plans, pronunciation approvals, local QA, MP3 repair/publication, and Plex API checks. Tests use isolated stores and mocked providers; they do not contact a hosted model or your real media services. The ffmpeg integration tests require ffmpeg on PATH. Local ASR is optional in a separate environment using `requirements-qa.lock`.
+Open `http://<host>:8787` and sign in as `bookdozer` with your password.
 
-Use `node --check web/app.js` and `python refresh_assets.py --check` after frontend changes. Parser ambiguity, unusual sentence punctuation, long-form listening quality, actual Plex client resume behavior, signed-out startup and portability remain active work. PDF/OCR, DRM removal and multi-character narration are not implemented. No books, generated voices/audio, model weights, private operational logs or previous private history are included here.
+- The first start downloads the Kokoro model (~340 MB).
+- Point Audiobookshelf or Plex at `./audiobooks`.
+- If your books are in Calibre, mount the Calibre library folder at `/books` and set `BOOKDOZER_LIBRARY_TYPE=calibre`.
 
-## Design references
+Bookdozer never writes to your library. On a GPU host, run `docker compose --profile gpu up -d bookdozer-gpu` to add the Qwen3 narrators. This needs the NVIDIA Container Toolkit.
 
-Booksmith owns one extraction/plan/queue/render/QA/delivery pipeline. It does not combine other applications' queues or interfaces. Related projects studied for ideas include [ebook2audiobook](https://github.com/DrewThomasson/ebook2audiobook), [Folivox](https://github.com/vatavale/folivox), [Alexandria](https://github.com/Finrandojin/alexandria-audiobook) and [Audiblez](https://github.com/santinic/audiblez). Their application source has not been vendored into this release.
+### One book from the command line
 
-The implementation depends on [Kokoro ONNX](https://github.com/thewh1teagle/kokoro-onnx), [Kokoro](https://github.com/hexgrad/kokoro), eSpeak, FastAPI, ebooklib, SoundFile, ffmpeg, Mutagen, PlexAPI and optional faster-whisper. These libraries, tools and model artifacts retain their own licenses. See `THIRD_PARTY_NOTICES.md`.
+```bash
+pip install git+https://github.com/neuralcataccel/bookdozer    # Python 3.11+, ffmpeg on PATH
+bookdozer convert "Pride and Prejudice.epub" -o ~/Audiobooks
+```
 
-Pause presets are engineering choices informed by listening and [English inter-sentence pause research](https://www.isca-archive.org/speechprosody_2024/owoicho24_speechprosody.pdf), not universal narration standards. No affiliation with Calibre, Plex or the model providers is implied.
+### From source (Windows/macOS/Linux)
 
-## Project licensing
+```bash
+python -m venv .venv && . .venv/bin/activate     # Windows: .venv\Scripts\activate
+pip install -r requirements.lock && pip install --no-deps -e .
+cp config.example.json config.local.json         # set library_root, output_root, delivery
+bookdozer download-models && bookdozer serve
+```
 
-The project license has not yet been selected. Public source availability does not grant additional licensing rights. Third-party licenses remain applicable to their respective components.
+`bookdozer config` prints the effective configuration. Every key can also be set as `BOOKDOZER_<KEY>`; see [docs/configuration.md](docs/configuration.md).
+
+## Features
+
+<p align="center"><img src="docs/images/catalog.png" alt="Discovery catalog with covers, community ratings, genre shelves and the search omnibox" width="880"></p>
+
+<p align="center"><img src="docs/images/drawer.png" alt="Book drawer with narrator, pace, chapter selection and preview" width="300"> <img src="docs/images/recording-room.png" alt="Conversion queue with chapter progress" width="580"></p>
+
+| | |
+|---|---|
+| **Library** | Calibre `metadata.db` (read-only) or any folder of EPUB/TXT files. MOBI/AZW3 are converted through Calibre's `ebook-convert`, run locally or in a container. Full-text search, genre/era/length/rating filters, series badges, duplicate-edition folding and *Surprise me*. |
+| **Ratings** | Optional community ratings and page counts from Open Library, cached locally. Goodreads and Audible lookups exist but are opt-in, because they use undocumented endpoints. Ratings can be written back to Calibre, Audiobookshelf and Plex. |
+| **Narration** | Kokoro: 20+ English voices on CPU (or NVIDIA through a resident renderer). Qwen3-TTS: four designed baritone narrators cloned from short reference clips. Genre-aware casting keeps one voice per series. Pace and three pacing styles. |
+| **Reading plan** | Chapter detection from the EPUB navigation with fallbacks. Optionally skips footnotes and front matter. Reading the whole book or one story from an anthology. Sentence and paragraph pauses (rule-based, or context-aware with an optional hosted decision model). |
+| **Pronunciation** | Book- and series-level dictionaries (`word = spoken form`). Occurrence-level review of ambiguous words (*lead*, *read*, *wind*…), with A/B previews before you approve. |
+| **Profiles** | Saved household reading profiles with revision history. Every queued job keeps an immutable snapshot of its settings. |
+| **Reliability** | Durable SQLite queue, resumable chunk/chapter cache, cancel/retry, recovery after restart, atomic staging → publish, and checksum-verified cleanup of intermediates. |
+| **Quality** | Sampled local Whisper checks with listening flags. Single-chapter repair creates a new edition that you approve after listening. |
+| **Delivery** | Plain folder, Audiobookshelf (with an optional scan request) or Plex (scan + per-track import verification + album metadata). |
+| **Batch GPU** | Headless Google Colab runner: 1–4 parallel GPU sessions, A100 → L4 fallback, chapter checkpoints that survive disconnects, live progress in the UI, verified ingest and automatic shutdown. See [docs/colab.md](docs/colab.md). |
+| **Access** | Single household login (PBKDF2, rate-limited), private-network allowlist, CSRF protection and strict security headers. It can sit behind a reverse proxy. |
+
+## How it works
+
+```
+Calibre / folder ──► catalog (SQLite, read-only source) ──► reading plan (chapters, spans, pauses, pronunciations)
+                                                              │
+                         Kokoro CPU · Kokoro CUDA · Qwen3 GPU · Colab GPU workers
+                                                              │
+       chapter WAV cache ─► tagged MP3 + M4B + metadata.json ─► staging ─► checksum verify ─► atomic publish
+                                                              │
+                              folder / Audiobookshelf / Plex ─► sampled Whisper QA ─► verified cleanup
+```
+
+## Performance
+
+Measured on one machine (Ryzen 9 7900X, RTX 4070 Ti). Your numbers will differ.
+
+| Engine | Speed | Notes |
+|---|---|---|
+| Kokoro ONNX, 6 CPU threads | ~5× real time | A 7h48m novel took 96 minutes |
+| Kokoro native CUDA | ~8× the CPU adapter | Resident renderer container |
+| Qwen3-TTS 1.7B, Colab A100 | several × real time | Batched by length; see [docs/colab.md](docs/colab.md) for compute-unit estimates |
+
+## Limits
+
+- English narration only. No PDF/OCR.
+- Chapter detection depends on the EPUB's navigation. Unusual books may need the single-chapter selection or a repair.
+- ASR sampling catches gross errors. It does not replace listening.
+
+## Responsible use
+
+Bookdozer is for **personal listening** of ebooks you're entitled to use.
+
+- **What it's for:** DRM-free purchases, public-domain works and your own writing.
+- **What it won't do:**
+  - It does not remove DRM and never will. Encrypted files are rejected. Circumventing DRM is illegal in many countries, even for personal use.
+  - It doesn't upload your books anywhere. Narration runs on your hardware, or on your own Colab account if you choose that.
+- **Sharing:** audiobooks you generate are for you and your household. Don't distribute them.
+- **Voices:** the bundled narrators are synthetic voices designed for this project. Please don't clone a real person's voice without their consent.
+
+## Project layout
+
+| Path | Contents |
+|---|---|
+| `bookdozer/` | The app: web UI, worker, engines, catalog, delivery |
+| `colab/` | Colab worker notebook and Google Drive setup |
+| `deploy/` | Windows service scripts and the native CUDA Kokoro renderer image |
+| `scripts/` | Maintenance tools |
+| `experiments/` | Benchmarks, auditions and evaluation harnesses used to choose defaults (not imported by the app) |
+| `tests/` | `pytest -q` |
+
+## Support the project
+
+Bookdozer is free and stays free. If it saves you time or money, you can [sponsor development](https://github.com/sponsors/neuralcataccel). Sponsorships pay for GPU testing time, code-signing certificates and new narrator voices.
+
+## Contributing
+
+Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Your first pull request will ask you to sign a short [Contributor License Agreement](CLA.md). You keep your rights, and the project can keep offering things like signed binaries alongside the open-source code.
+
+## License
+
+Bookdozer is licensed under the [GNU AGPL-3.0](LICENSE). Model weights, voices and third-party tools keep their own licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The name "Bookdozer" is covered by a separate [trademark policy](TRADEMARKS.md): forks are welcome under a different name.

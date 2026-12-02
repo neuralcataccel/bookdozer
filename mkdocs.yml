@@ -1,0 +1,56 @@
+site_name: Bookdozer
+site_description: Turn your DRM-free ebook library into chaptered audiobooks with local neural narration.
+site_url: https://neuralcataccel.github.io/bookdozer/
+repo_url: https://github.com/neuralcataccel/bookdozer
+repo_name: neuralcataccel/bookdozer
+edit_uri: ""
+copyright: Bookdozer is free software under the AGPL-3.0.
+
+theme:
+  name: material
+  logo: assets/mark.svg
+  favicon: assets/mark.svg
+  font:
+    text: Source Sans 3
+    code: JetBrains Mono
+  palette:
+    - scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Dark mode
+    - scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Light mode
+  features:
+    - navigation.instant
+    - navigation.top
+    - content.code.copy
+    - search.highlight
+
+extra_css:
+  - assets/site.css
+
+nav:
+  - Home: index.md
+  - Listen: listen.md
+  - Quick start: quickstart.md
+  - Configuration: configuration.md
+  - Colab GPU batches: colab.md
+  - FAQ: faq.md
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.details

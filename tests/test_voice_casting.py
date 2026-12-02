@@ -1,9 +1,7 @@
 import json
 
-import speech
-import voice_casting
-
-
+from bookdozer import speech
+from bookdozer import voice_casting
 def test_all_us_male_voices_are_registered_in_speech():
     ids = {v['id'] for v in speech.VOICES}
     ordinary_ids = [v['id'] for v in speech.ORDINARY_VOICES]
@@ -11,7 +9,7 @@ def test_all_us_male_voices_are_registered_in_speech():
         assert vid in ids
         assert vid in ordinary_ids
         assert speech.voice_info(vid)['lang'] == 'en-us'
-    # Ordinary narrator menu contains strictly the user's 4 approved US male voices, Michael first.
+    # Ordinary narrator menu contains strictly the 4 approved US male voices, Michael first.
     assert ordinary_ids == ['am_michael', 'am_echo', 'am_onyx', 'am_liam']
     assert speech.DEFAULT_VOICE == 'am_michael'
     for rejected in ('am_eric', 'am_fenrir', 'am_adam', 'am_puck', 'af_heart', 'bf_emma'):

@@ -8,9 +8,9 @@ import pytest
 import soundfile as sf
 from ebooklib import epub
 
-import worker
-import store
-from extract import EXTRACTOR_VERSION, read_epub
+from bookdozer import worker
+from bookdozer import store
+from bookdozer.extract import EXTRACTOR_VERSION, read_epub
 
 
 def make_book(tmp_path, documents, toc):
@@ -126,7 +126,7 @@ def test_worker_reuses_only_matching_legacy_audio_after_chapter_regrouping(tmp_p
     assert hashlib.sha256(old.read_bytes()).hexdigest() == original_hash
     finished = store.get_job(job['id'])
     assert finished['status'] == 'awaiting_plex' and finished['done_chunks'] == 2
-    manifest = json.loads((Path(finished['output_path']) / 'booksmith.json').read_text())
+    manifest = json.loads((Path(finished['output_path']) / 'bookdozer.json').read_text())
     assert manifest['extraction_version'] == EXTRACTOR_VERSION
     assert manifest['tracks'][0]['sha256'] == hashlib.sha256(b'encoded test').hexdigest()
     plan = json.loads((root / 'reading-plan.json').read_text(encoding='utf-8'))
@@ -140,7 +140,7 @@ def test_worker_reuses_only_matching_legacy_audio_after_chapter_regrouping(tmp_p
 def test_nas_copy_validation_blocks_corruption_and_stale_tracks(tmp_path, problem):
     audio = tmp_path / '001.mp3'
     audio.write_bytes(b'valid audio')
-    (tmp_path / 'booksmith.json').write_text('{}')
+    (tmp_path / 'bookdozer.json').write_text('{}')
     tracks = [{'file':'001.mp3', 'bytes':11, 'sha256':hashlib.sha256(b'valid audio').hexdigest()}]
     if problem == 'corruption':
         audio.write_bytes(b'wrong audio')
@@ -150,7 +150,7 @@ def test_nas_copy_validation_blocks_corruption_and_stale_tracks(tmp_path, proble
         (tmp_path / 'old-chapter.mp3').write_bytes(b'left over')
     with pytest.raises(RuntimeError):
         worker.verify_staging(tmp_path, tracks, False)
-    assert (tmp_path / 'booksmith.json').exists()
+    assert (tmp_path / 'bookdozer.json').exists()
 
 
 @pytest.mark.parametrize('toc', [[], [('one.xhtml', 'Only navigation entry')]])

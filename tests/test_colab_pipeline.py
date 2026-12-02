@@ -5,13 +5,11 @@ from types import SimpleNamespace
 from ebooklib import epub
 import pytest
 
-import colab_ingest
-import colab_packet
-import colab_worker
-import store
-import worker
-
-
+from bookdozer import colab_ingest
+from bookdozer import colab_packet
+from bookdozer import colab_worker
+from bookdozer import store
+from bookdozer import worker
 def _make_two_chapter_epub(tmp_path):
     path = tmp_path / 'sample.epub'
     book = epub.EpubBook()
@@ -39,8 +37,8 @@ class _FakeTokenizerModel:
 
 def test_colab_end_to_end_checkpoint_resume_and_atomic_ingest(tmp_path, monkeypatch):
     (tmp_path / 'extract-work').mkdir()
-    monkeypatch.setattr('extract.WORK', tmp_path / 'extract-work')
-    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'booksmith.sqlite')
+    monkeypatch.setattr('bookdozer.extract.WORK', tmp_path / 'extract-work')
+    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'bookdozer.sqlite')
     monkeypatch.setattr(store, 'prepare_dirs', lambda: None)
     monkeypatch.setattr(colab_ingest, 'WORK', tmp_path / 'work')
     monkeypatch.setattr(colab_ingest, 'CONFIG', {
@@ -91,7 +89,7 @@ def test_colab_end_to_end_checkpoint_resume_and_atomic_ingest(tmp_path, monkeypa
     assert complete['job_id'] == packet['job_id']
     done_bundle = done_dir / packet['job_id']
     assert (done_bundle / 'bundle-complete.json').is_file()
-    assert (done_bundle / 'booksmith.json').is_file()
+    assert (done_bundle / 'bookdozer.json').is_file()
     assert (done_bundle / 'metadata.json').is_file()
     assert (done_bundle / 'The Iron Harbor.m4b').is_file()
 
@@ -132,7 +130,7 @@ def test_colab_ingest_rejects_tampered_track(tmp_path):
 
 def test_colab_packet_auto_pronunciation_resolves_and_records_heteronyms(tmp_path, monkeypatch):
     (tmp_path / 'extract-work').mkdir()
-    monkeypatch.setattr('extract.WORK', tmp_path / 'extract-work')
+    monkeypatch.setattr('bookdozer.extract.WORK', tmp_path / 'extract-work')
     txt = tmp_path / 'heteronym.txt'
     txt.write_text('Yesterday, she read the letter beside a heavy lead pipe.', encoding='utf-8')
 
@@ -144,7 +142,7 @@ def test_colab_packet_auto_pronunciation_resolves_and_records_heteronyms(tmp_pat
             seen_phonemes.append((text, is_phonemes))
             return None, None, [('a', 0.1)]
 
-    monkeypatch.setattr('colab_packet.occurrence_phones.align',
+    monkeypatch.setattr('bookdozer.colab_packet.occurrence_phones.align',
                         lambda text, mapped, tok, lang='en-us': ('CUSTOM_PHONES', [{'id': o['id'], 'status': 'applied'} for o in mapped]))
 
     def fake_decide(payload, owner, choices):
@@ -164,8 +162,8 @@ def test_colab_packet_auto_pronunciation_resolves_and_records_heteronyms(tmp_pat
 
 def test_qwen3_end_to_end_segment_split_retry_checkpoint_resume_and_ingest(tmp_path, monkeypatch):
     (tmp_path / 'extract-work').mkdir()
-    monkeypatch.setattr('extract.WORK', tmp_path / 'extract-work')
-    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'booksmith.sqlite')
+    monkeypatch.setattr('bookdozer.extract.WORK', tmp_path / 'extract-work')
+    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'bookdozer.sqlite')
     monkeypatch.setattr(store, 'prepare_dirs', lambda: None)
     monkeypatch.setattr(colab_ingest, 'WORK', tmp_path / 'work')
     monkeypatch.setattr(colab_ingest, 'CONFIG', {
@@ -188,7 +186,7 @@ def test_qwen3_end_to_end_segment_split_retry_checkpoint_resume_and_ingest(tmp_p
         'description': 'A brooding dark fantasy novel.',
     }
 
-    import voice_casting
+    from bookdozer import voice_casting
     cast = voice_casting.cast_qwen3_book(book)
     assert cast['genre_bucket'] == 'dark_fantasy_horror'
     assert cast['voice_id'] == 'qwen3-baritone-deep'
@@ -243,8 +241,8 @@ def test_qwen3_end_to_end_segment_split_retry_checkpoint_resume_and_ingest(tmp_p
     from mutagen.id3 import ID3
     tags = ID3(str(done_bundle / '001 - Chapter 1.mp3'))
     txxx = {frame.desc: frame.text[0] for frame in tags.getall('TXXX')}
-    assert txxx['BOOKSMITH_ENGINE'] == 'qwen3'
-    assert txxx['BOOKSMITH_VOICE'] == 'qwen3-baritone-deep'
+    assert txxx['BOOKDOZER_ENGINE'] == 'qwen3'
+    assert txxx['BOOKDOZER_VOICE'] == 'qwen3-baritone-deep'
 
     # 4. Atomic ingest -> clean folder + ABS narrator credits Qwen3-TTS 1.7B Baritone!
     published = colab_ingest.ingest_bundle(done_bundle, dry_run=False, skip_plex=True)
@@ -252,7 +250,7 @@ def test_qwen3_end_to_end_segment_split_retry_checkpoint_resume_and_ingest(tmp_p
     final_dir = Path(published['output_path'])
     assert final_dir == tmp_path / 'nas_final' / 'A. V. Sterling' / 'Shadows of the Keep'
     abs_meta = json.loads((final_dir / 'metadata.json').read_text(encoding='utf-8'))
-    assert abs_meta['narrators'] == ['Booksmith · Deep Bass-Baritone (Qwen3-TTS 1.7B)']
+    assert abs_meta['narrators'] == ['Bookdozer · Deep Bass-Baritone (Qwen3-TTS 1.7B)']
     assert abs_meta['series'] == ['Keep Trilogy #2']
     assert (final_dir / 'Shadows of the Keep.m4b').is_file()
 
@@ -279,7 +277,7 @@ def test_qwen3_segment_splitter_and_audio_sanity_guard():
 
 
 def test_select_priority_book_ids_respects_tier_owned_and_batch_jobs(tmp_path, monkeypatch):
-    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'booksmith.sqlite')
+    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'bookdozer.sqlite')
     monkeypatch.setattr(store, 'prepare_dirs', lambda: None)
     store.init()
     with store.db() as con:

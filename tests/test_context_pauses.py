@@ -6,10 +6,10 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-import context_pauses as cp
-import reading_plan
-import speech
-import store
+from bookdozer import context_pauses as cp
+from bookdozer import reading_plan
+from bookdozer import speech
+from bookdozer import store
 from test_repair import parent_edition
 
 
@@ -117,7 +117,7 @@ def test_outage_is_a_retained_explicit_baseline_not_a_failed_or_rebilled_book(ch
 
 def test_monthly_budget_counts_current_month_and_retains_legacy_limits(tmp_path,monkeypatch):
     import time
-    import jev_client
+    from bookdozer import jev_client
     monkeypatch.setattr(store,'DB_PATH',tmp_path/'store.sqlite');monkeypatch.setattr(store,'prepare_dirs',lambda:None);store.init()
     with store.db() as con:
         con.execute("INSERT INTO jev_calls VALUES ('old','old','complete','{}',9,0,0,0)")
@@ -132,7 +132,7 @@ def test_monthly_budget_counts_current_month_and_retains_legacy_limits(tmp_path,
 
 
 def test_typed_paragraph_batch_validates_and_caches_every_answer(tmp_path,monkeypatch):
-    import jev_client
+    from bookdozer import jev_client
     monkeypatch.setattr(store,'DB_PATH',tmp_path/'store.sqlite');monkeypatch.setattr(store,'prepare_dirs',lambda:None);store.init()
     calls=[]
     def send(payload):
@@ -147,10 +147,10 @@ def test_typed_paragraph_batch_validates_and_caches_every_answer(tmp_path,monkey
 
 
 def test_existing_worker_publishes_contextual_edition_and_retains_plans(parent_edition,monkeypatch):
-    import worker
-    import retention
+    from bookdozer import worker
+    from bookdozer import retention
     parent,_,output,generated,work=parent_edition
-    old=retention.digest(output/'booksmith.json')
+    old=retention.digest(output/'bookdozer.json')
     original=speech.generate
     def timed(text,opts,path):
         result=original(text,opts,path)
@@ -177,10 +177,10 @@ def test_existing_worker_publishes_contextual_edition_and_retains_plans(parent_e
     request=store.create_job('book',{'id':1,'title':parent['title'],'author':parent['author']},opts,speech.cache_key(1,opts,opts['source_sha256']))
     worker.process_book(store.claim_next())
     result=store.get_job(request['id']);assert result['status']=='awaiting_plex'
-    manifest=json.loads((Path(result['output_path'])/'booksmith.json').read_text(encoding='utf-8'))
+    manifest=json.loads((Path(result['output_path'])/'bookdozer.json').read_text(encoding='utf-8'))
     assert manifest['contextual_pauses']==cp.POLICY
     assert result['audio_seconds']==pytest.approx(manifest['audio_seconds'])
     assert len(manifest['render_index']['chapters'])==2
     assert all('contextual_pauses' in c for c in manifest['render_index']['chapters'])
     assert len(list((work/request['id']/'pause-plans').glob('chapter-*.json')))==2
-    assert retention.digest(output/'booksmith.json')==old
+    assert retention.digest(output/'bookdozer.json')==old

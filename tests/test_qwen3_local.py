@@ -1,25 +1,25 @@
+import json
 from pathlib import Path
 from fastapi.testclient import TestClient
 
-import app as booksmith_app
-import catalogue
-import qwen3_local
-import qwen3_local_server
-import speech
-import store
-import worker
-
-
+from bookdozer import app as bookdozer_app
+from bookdozer import catalogue
+from bookdozer import qwen3_local
+from bookdozer import qwen3_local_server
+from bookdozer import speech
+from bookdozer import store
+from bookdozer import worker
 def test_web_config_exposes_only_qwen3_baritone_voices(tmp_path, monkeypatch):
     monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'qwen3.sqlite')
     monkeypatch.setattr(store, 'prepare_dirs', lambda: None)
     monkeypatch.setattr(catalogue, 'sync', lambda *a, **kw: None)
     monkeypatch.setattr(worker, 'start', lambda: None)
     monkeypatch.setattr(worker, 'stop', lambda: None)
-    monkeypatch.setattr(booksmith_app.AUTH, 'enabled', False)
+    monkeypatch.setattr(bookdozer_app.AUTH, 'enabled', False)
+    monkeypatch.setattr(qwen3_local, 'available', lambda: True)
     store.init()
 
-    with TestClient(booksmith_app.app, base_url='http://127.0.0.1:8787', client=('127.0.0.1', 50000)) as client:
+    with TestClient(bookdozer_app.app, base_url='http://127.0.0.1:8787', client=('127.0.0.1', 50000)) as client:
         cfg = client.get('/api/config')
         assert cfg.status_code == 200
         body = cfg.json()
@@ -88,13 +88,13 @@ def test_qwen3_local_server_segment_splitting_and_audio_guard():
 
 
 def test_colab_stage_and_queue_api(tmp_path, monkeypatch):
-    import colab_packet
+    from bookdozer import colab_packet
     monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'colab_stage.sqlite')
     monkeypatch.setattr(store, 'prepare_dirs', lambda: None)
     monkeypatch.setattr(catalogue, 'sync', lambda *a, **kw: None)
     monkeypatch.setattr(worker, 'start', lambda: None)
     monkeypatch.setattr(worker, 'stop', lambda: None)
-    monkeypatch.setattr(booksmith_app.AUTH, 'enabled', False)
+    monkeypatch.setattr(bookdozer_app.AUTH, 'enabled', False)
     store.init()
 
     seen = {}
@@ -108,7 +108,7 @@ def test_colab_stage_and_queue_api(tmp_path, monkeypatch):
                     priority_score, packet_path, drive_bundle, chapters_done, chapters_total,
                     audio_seconds, cu_estimate, qa_summary, error, created, updated)
                    VALUES ('j-colab-1',?,'j-colab-1','42','Dune','Frank Herbert',?,'scifi_space_opera','queued',
-                           0,'/tmp/p.gz','gdrive:BooksmithBatch/queue/j-colab-1',0,20,0,0,'{}',NULL,1,1)''',
+                           0,'/tmp/p.gz','gdrive:BookdozerBatch/queue/j-colab-1',0,20,0,0,'{}',NULL,1,1)''',
                 (book_id, voice),
             )
         return {
@@ -124,12 +124,12 @@ def test_colab_stage_and_queue_api(tmp_path, monkeypatch):
 
     monkeypatch.setattr(colab_packet, 'stage_book_for_colab', fake_stage)
 
-    with TestClient(booksmith_app.app, base_url='http://127.0.0.1:8787', client=('127.0.0.1', 50000)) as client:
+    with TestClient(bookdozer_app.app, base_url='http://127.0.0.1:8787', client=('127.0.0.1', 50000)) as client:
         csrf = store.meta('csrf', 'test-token')
         r = client.post(
             '/api/colab/stage',
             json={'book_id': 42, 'voice': 'qwen3-baritone-crisp'},
-            headers={'x-booksmith-token': csrf},
+            headers={'x-bookdozer-token': csrf},
         )
         assert r.status_code == 202
         assert r.json()['uploaded'] is True
@@ -139,3 +139,33 @@ def test_colab_stage_and_queue_api(tmp_path, monkeypatch):
         assert q.status_code == 200
         assert q.json()['queued'] == 1
         assert q.json()['items'][0]['title'] == 'Dune'
+
+
+def test_web_config_falls_back_to_kokoro_voices_without_qwen3(tmp_path, monkeypatch):
+    from bookdozer import speech
+    monkeypatch.setattr(qwen3_local, 'available', lambda: False)
+    voices = [v['id'] for v in speech.web_voices()]
+    assert voices and not set(voices) & speech.QWEN3_VOICE_IDS and 'am_michael' in voices
+    assert speech.web_default_voice() == 'am_michael'
+
+
+
+def test_qwen3_requests_are_ascii_safe_on_the_wire(monkeypatch):
+    sent = []
+
+    class Pipe:
+        def write(self, line): sent.append(line)
+        def flush(self): pass
+
+    class Out:
+        @staticmethod
+        def readline(): return '{"ok": true}\n'
+
+    class Proc:
+        stdin, stdout = Pipe(), Out()
+        def poll(self): return None
+
+    monkeypatch.setattr(qwen3_local, '_ensure_process', lambda: Proc())
+    monkeypatch.setattr(qwen3_local, '_schedule_idle_shutdown', lambda: None)
+    qwen3_local._send_request({'text': '“Hello,” he said — it’s late.'})
+    assert sent and sent[0].isascii() and json.loads(sent[0])['text'].startswith('\u201cHello')

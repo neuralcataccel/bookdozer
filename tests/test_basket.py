@@ -2,16 +2,14 @@ import json
 import time
 from fastapi.testclient import TestClient
 
-import app
-import basket
-import catalogue
-import ratings_enrich
-import store
-
-
+from bookdozer import app
+from bookdozer import basket
+from bookdozer import catalogue
+from bookdozer import ratings_enrich
+from bookdozer import store
 def _seed_basket_env(tmp_path, monkeypatch):
-    import worker
-    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'booksmith.sqlite')
+    from bookdozer import worker
+    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'bookdozer.sqlite')
     monkeypatch.setattr(store, 'prepare_dirs', lambda: None)
     monkeypatch.setattr(catalogue, 'sync', lambda force=False: None)
     monkeypatch.setattr(worker, 'start', lambda: None)
@@ -51,7 +49,7 @@ def _seed_basket_env(tmp_path, monkeypatch):
     ]
     with store.db() as con:
         con.executemany(
-            '''INSERT INTO books(id,title,author,author_sort,series,series_index,path,formats,language,has_cover,added,description,rating,tags,publisher,pubdate,identifiers,want_to_read,priority_list,supported)
+            '''INSERT INTO books(id,title,author,author_sort,series,series_index,path,formats,language,has_cover,added,description,rating,tags,publisher,pubdate,identifiers,want_list,priority_list,supported)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
             books,
         )
@@ -69,29 +67,29 @@ def _seed_basket_env(tmp_path, monkeypatch):
         )
 
 
-def test_toggle_want_to_read_updates_db_and_calls_calibre_writer(tmp_path, monkeypatch):
+def test_toggle_want_list_updates_db_and_calls_calibre_writer(tmp_path, monkeypatch):
     _seed_basket_env(tmp_path, monkeypatch)
     calls = []
-    res_on = basket.toggle_want_to_read(2, saved=True, calibre_writer=calls.append)
-    assert res_on['want_to_read'] is True
+    res_on = basket.toggle_want_list(2, saved=True, calibre_writer=calls.append)
+    assert res_on['want_list'] is True
     assert res_on['calibre_queued'] is True
     assert calls == [[{'book_id': 2, 'saved': True}]]
 
     with store.db() as con:
-        val = con.execute('SELECT want_to_read FROM books WHERE id=2').fetchone()[0]
+        val = con.execute('SELECT want_list FROM books WHERE id=2').fetchone()[0]
     assert val == 10
 
-    res_off = basket.toggle_want_to_read(2, saved=False, calibre_writer=calls.append)
-    assert res_off['want_to_read'] is False
+    res_off = basket.toggle_want_list(2, saved=False, calibre_writer=calls.append)
+    assert res_off['want_list'] is False
     assert calls[-1] == [{'book_id': 2, 'saved': False}]
     with store.db() as con:
-        val = con.execute('SELECT want_to_read FROM books WHERE id=2').fetchone()[0]
+        val = con.execute('SELECT want_list FROM books WHERE id=2').fetchone()[0]
     assert val is None
 
 
 def test_queue_local_batch_and_skip_already_queued(tmp_path, monkeypatch):
     _seed_basket_env(tmp_path, monkeypatch)
-    basket.toggle_want_to_read(2, saved=True, sync_calibre=False)
+    basket.toggle_want_list(2, saved=True, sync_calibre=False)
     woke = []
 
     res = basket.queue_local_batch(voice='auto', limit=10, skip_owned=True, wake_fn=lambda: woke.append(True))
@@ -137,13 +135,13 @@ def test_basket_api_endpoints_and_spotlight_enrichment(tmp_path, monkeypatch):
     monkeypatch.setattr(basket, '_ensure_calibre_writer', lambda: None)
     monkeypatch.setattr(
         basket,
-        'toggle_want_to_read',
+        'toggle_want_list',
         lambda bid, saved=None, sync_calibre=True, calibre_writer=None: _orig_toggle(
             bid, saved=saved, sync_calibre=sync_calibre, calibre_writer=calibre_writes.append
         ),
     )
 
-    # Verify spotlight enrichment selects WantToRead, Tech Leader Books, and newest books (even without ISBN)
+    # Verify spotlight enrichment selects reading-list books, Tech Leader Books, and newest books (even without ISBN)
     cands = ratings_enrich._select_candidates(limit=10)
     cand_ids = [c['book_id'] for c in cands]
     assert 1 in cand_ids
@@ -151,19 +149,19 @@ def test_basket_api_endpoints_and_spotlight_enrichment(tmp_path, monkeypatch):
 
     with TestClient(app.app, base_url='http://127.0.0.1:8787', client=('127.0.0.1', 50000)) as client:
         csrf = client.get('/api/config').json()['csrf']
-        headers = {'X-Booksmith-Token': csrf}
+        headers = {'X-Bookdozer-Token': csrf}
 
         # Star book 3 via API
-        r = client.post('/api/books/3/want_to_read', json={'saved': True}, headers=headers)
+        r = client.post('/api/books/3/want_list', json={'saved': True}, headers=headers)
         assert r.status_code == 200
-        assert r.json()['want_to_read'] is True
+        assert r.json()['want_list'] is True
         assert calibre_writes[-1] == [{'book_id': 3, 'saved': True}]
 
-        # Facets expose updated want_to_read count and basket_batch status
+        # Facets expose updated want_list count and basket_batch status
         f = client.get('/api/books/facets')
         assert f.status_code == 200
         fdata = f.json()
-        assert fdata['shelves']['want_to_read'] == 2
+        assert fdata['shelves']['want_list'] == 2
         assert 'basket_batch' in fdata
 
         # Stage Colab batch via API (mocked stager)
@@ -184,4 +182,4 @@ def test_basket_api_endpoints_and_spotlight_enrichment(tmp_path, monkeypatch):
         assert bl.json()['queued'] == 2
 
 
-_orig_toggle = basket.toggle_want_to_read
+_orig_toggle = basket.toggle_want_list

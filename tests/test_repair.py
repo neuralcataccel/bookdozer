@@ -7,16 +7,16 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-import catalogue
-import extract
-import profiles
-import pronunciation
-import reading_plan
-import repair
-import retention
-import speech
-import store
-import worker
+from bookdozer import catalogue
+from bookdozer import extract
+from bookdozer import profiles
+from bookdozer import pronunciation
+from bookdozer import reading_plan
+from bookdozer import repair
+from bookdozer import retention
+from bookdozer import speech
+from bookdozer import store
+from bookdozer import worker
 from test_chapters import make_book
 
 
@@ -55,7 +55,7 @@ def parent_edition(tmp_path,monkeypatch):
     job=store.claim_next();worker.STOP.clear();worker.process_book(job)
     store.update_job(job['id'],status='ready',plex_key='7')
     job=store.get_job(job['id']);output=Path(job['output_path'])
-    manifest=json.loads((output/'booksmith.json').read_text(encoding='utf-8'))
+    manifest=json.loads((output/'bookdozer.json').read_text(encoding='utf-8'))
     monkeypatch.setattr(retention.plex_delivery,'indexed_tracks',lambda folder:[(str(i),'7',str(Path(folder)/t['file'])) for i,t in enumerate(manifest['tracks'])])
     assert retention.prune(job['id'])>0
     assert not (work/job['id']/f'audio-v{extract.EXTRACTOR_VERSION}').exists()
@@ -91,7 +91,7 @@ def test_repair_after_cleanup_renders_only_target_and_waits_for_approval(parent_
     assert finished['status']=='awaiting_plex' and finished['output_path']!=job['output_path']
     assert generated==['Two','reed ah came home and closed the window.']
     assert [retention.digest(output/t['file']) for t in manifest['tracks']]==original_hashes
-    new_manifest=json.loads((Path(finished['output_path'])/'booksmith.json').read_text(encoding='utf-8'))
+    new_manifest=json.loads((Path(finished['output_path'])/'bookdozer.json').read_text(encoding='utf-8'))
     assert new_manifest['album_title']!=manifest['album_title']
     assert new_manifest['tracks'][0]['copied_audio_sha256']==repair.payload_digest(output/manifest['tracks'][0]['file'])
 
@@ -132,15 +132,15 @@ def test_parent_manifest_changes_block_a_queued_repair(parent_edition):
     job,manifest,output,_,_=parent_edition
     request=repair.create(job['id'],0)
     manifest['summary']='Changed after queueing'
-    (output/'booksmith.json').write_text(json.dumps(manifest),encoding='utf-8')
+    (output/'bookdozer.json').write_text(json.dumps(manifest),encoding='utf-8')
     with pytest.raises(ValueError,match='parent changed'):
         worker.process_book(store.claim_next())
     assert not (Path(worker.CONFIG['staging_root'])/f"{request['id']}-v7").exists()
 
 
 def test_repair_api_requires_csrf_and_rejects_voice_changes(parent_edition,monkeypatch):
-    import app
-    from access import AccessControl
+    from bookdozer import app
+    from bookdozer.access import AccessControl
     from fastapi.testclient import TestClient
     monkeypatch.setattr(app,'AUTH',AccessControl(settings={}))
     monkeypatch.setattr(app.catalogue,'sync',lambda *a,**kw:None)
@@ -149,7 +149,7 @@ def test_repair_api_requires_csrf_and_rejects_voice_changes(parent_edition,monke
     monkeypatch.setattr(app,'WORK',parent_edition[-1])
     jid=parent_edition[0]['id']
     with TestClient(app.app,base_url='http://localhost:8787',client=('127.0.0.1',50000)) as c:
-        headers={'X-Booksmith-Token':c.get('/api/config').json()['csrf']}
+        headers={'X-Bookdozer-Token':c.get('/api/config').json()['csrf']}
         assert c.get(f'/api/jobs/{jid}/repair').status_code==200
         assert c.post(f'/api/jobs/{jid}/repair',json={'chapter':0}).status_code==403
         assert c.post(f'/api/jobs/{jid}/repair',json={'chapter':0,'voice':'am_eric'},headers=headers).status_code==422

@@ -3,11 +3,9 @@ import re
 
 import pytest
 
-import occurrence_phones as phones
-import pronunciation
-import reading_plan
-
-
+from bookdozer import occurrence_phones as phones
+from bookdozer import pronunciation
+from bookdozer import reading_plan
 def occurrence(text, word, choice, nth=0):
     match=list(re.finditer(r'\b'+word+r'\b',text,re.I))[nth]
     return {'id':str(nth)+word,'word':word,'choice':choice,'start':match.start(),'end':match.end()}
@@ -110,7 +108,7 @@ def test_source_block_identity_survives_anthology_selection_and_resegmentation()
 def test_renderer_records_the_actual_phone_input_and_rejects_changed_cached_audio(tmp_path,monkeypatch,tokenizer):
     import numpy as np
     import soundfile as sf
-    import speech
+    from bookdozer import speech
     seen=[]
     class Engine:
         def __init__(self):self.tokenizer=tokenizer
@@ -132,7 +130,7 @@ def test_renderer_records_the_actual_phone_input_and_rejects_changed_cached_audi
 
 def test_renderer_keeps_baseline_and_records_an_unapplied_number_context(tmp_path,monkeypatch,tokenizer):
     import numpy as np
-    import speech
+    from bookdozer import speech
     seen=[]
     class Engine:
         def __init__(self):self.tokenizer=tokenizer

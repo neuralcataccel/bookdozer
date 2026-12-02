@@ -6,10 +6,8 @@ from pathlib import Path
 
 import pytest
 
-import retention
-import store
-
-
+from bookdozer import retention
+from bookdozer import store
 @pytest.fixture
 def delivered(tmp_path, monkeypatch):
     monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'jobs.sqlite')
@@ -36,7 +34,7 @@ def delivered(tmp_path, monkeypatch):
     (output / '001.mp3').write_bytes(b'final audio')
     manifest = {'job_id': j['id'], 'edition_key': 'edition', 'relative_folder': 'Author/Novel',
                 'tracks': [{'file': '001.mp3', 'sha256': hashlib.sha256(b'final audio').hexdigest(), 'bytes': 11}]}
-    (output / 'booksmith.json').write_text(json.dumps(manifest))
+    (output / 'bookdozer.json').write_text(json.dumps(manifest))
     store.update_job(j['id'], status='ready', output_path=str(output), plex_key='7')
     monkeypatch.setattr(retention.plex_delivery, 'indexed_tracks', lambda folder: [('1', '7', str(Path(folder) / '001.mp3'))])
     return store.get_job(j['id']), root, output, manifest
@@ -93,7 +91,7 @@ def test_delivery_failure_keeps_every_intermediate(delivered, monkeypatch, probl
         monkeypatch.setattr(retention.plex_delivery, 'indexed_tracks', lambda folder: (_ for _ in ()).throw(ConnectionError('offline')))
     else:
         manifest['edition_key' if problem == 'wrong_manifest' else 'relative_folder'] = 'wrong' if problem == 'wrong_manifest' else '../elsewhere'
-        (output / 'booksmith.json').write_text(json.dumps(manifest))
+        (output / 'bookdozer.json').write_text(json.dumps(manifest))
     with pytest.raises((ValueError, FileNotFoundError, ConnectionError)):
         retention.prune(job['id'])
     assert (root / 'chapters' / '001.mp3').exists()
@@ -104,7 +102,7 @@ def test_delivery_failure_keeps_every_intermediate(delivered, monkeypatch, probl
 def test_interrupted_legacy_cleanup_resumes_without_local_mp3(delivered, monkeypatch):
     job, root, output, manifest = delivered
     del manifest['tracks'][0]['sha256']
-    (output / 'booksmith.json').write_text(json.dumps(manifest))
+    (output / 'bookdozer.json').write_text(json.dumps(manifest))
     original = Path.unlink
     def interrupted(path, *args, **kwargs):
         if path.suffix == '.wav':
@@ -130,8 +128,8 @@ def test_junction_cannot_make_cleanup_delete_outside_workspace(delivered, tmp_pa
     if os.name == 'nt':
         # Directory junctions do not require Windows developer-mode symlink privileges.
         result = subprocess.run(['powershell', '-NoProfile', '-Command',
-            '$ErrorActionPreference="Stop"; New-Item -ItemType Junction -Path $env:BOOKSMITH_TEST_JUNCTION -Target $env:BOOKSMITH_TEST_OUTSIDE | Out-Null'],
-            env={**os.environ, 'BOOKSMITH_TEST_JUNCTION': str(junction), 'BOOKSMITH_TEST_OUTSIDE': str(outside)}, capture_output=True)
+            '$ErrorActionPreference="Stop"; New-Item -ItemType Junction -Path $env:BOOKDOZER_TEST_JUNCTION -Target $env:BOOKDOZER_TEST_OUTSIDE | Out-Null'],
+            env={**os.environ, 'BOOKDOZER_TEST_JUNCTION': str(junction), 'BOOKDOZER_TEST_OUTSIDE': str(outside)}, capture_output=True)
         assert result.returncode == 0, result.stderr.decode(errors='replace')
     else:
         junction.symlink_to(outside, target_is_directory=True)
@@ -145,3 +143,14 @@ def test_junction_cannot_make_cleanup_delete_outside_workspace(delivered, tmp_pa
             junction.rmdir()
         else:
             junction.unlink()
+
+
+
+def test_folder_delivery_prunes_without_consulting_plex(delivered, monkeypatch):
+    from bookdozer import delivery
+    job, root, output, _ = delivered
+    monkeypatch.setitem(delivery.CONFIG, 'delivery', 'folder')
+    store.update_job(job['id'], plex_key=None)
+    monkeypatch.setattr(retention.plex_delivery, 'indexed_tracks', lambda folder: pytest.fail('Plex must not be queried'))
+    assert retention.prune(job['id']) > 0
+    assert (output / '001.mp3').read_bytes() == b'final audio' and not (root / 'chapters').exists()

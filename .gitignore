@@ -34,6 +34,10 @@ access.json
 *.mobi
 *.azw3
 
+# Machine-specific configuration (see config.example.json).
 config.local.json
-private/
-*.zip
+config.json
+*.egg-info/
+
+# Sample audio for the docs site (public-domain text, synthetic narrators).
+!docs/audio/*.mp3

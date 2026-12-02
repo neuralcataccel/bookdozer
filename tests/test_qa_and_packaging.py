@@ -9,10 +9,10 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-import abs_metadata
-import plex_delivery
-import worker
-from qa_novel import verify_final
+from bookdozer import abs_metadata
+from bookdozer import plex_delivery
+from bookdozer import worker
+from bookdozer.qa_novel import verify_final
 
 
 def _mock_plex_verify(tmp_path, monkeypatch, tracks_meta, render_chapters, encoded_lengths, total_audio):
@@ -117,7 +117,7 @@ def test_abs_metadata_and_staging_verification(tmp_path):
         'album_title': 'The Name of the Wind',
         'summary': 'A tale of Kvothe.',
         'edition_key': 'a' * 64,
-        'engine': 'kokoro-native-0.9.4-booksmith-1',
+        'engine': 'kokoro-native-0.9.4-bookdozer-1',
         'audio_seconds': 150.5,
         'options': {'voice': 'am_eric', 'style': 'natural', 'pace': 1.0},
         'tracks': [
@@ -156,7 +156,7 @@ def test_abs_metadata_and_staging_verification(tmp_path):
     # Verify staging accepts metadata.json when declared in extras and rejects undeclared files.
     (tmp_path / '001.mp3').write_bytes(b'audio1')
     (tmp_path / '002.mp3').write_bytes(b'audio2')
-    (tmp_path / 'booksmith.json').write_text('{}')
+    (tmp_path / 'bookdozer.json').write_text('{}')
     tracks = [
         {'file': '001.mp3', 'bytes': 6, 'sha256': hashlib.sha256(b'audio1').hexdigest()},
         {'file': '002.mp3', 'bytes': 6, 'sha256': hashlib.sha256(b'audio2').hexdigest()},

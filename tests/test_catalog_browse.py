@@ -1,15 +1,14 @@
 import json
 from fastapi.testclient import TestClient
 
-import app
-import catalogue
-import ratings_enrich
-import store
-
-
+from bookdozer import app
+from bookdozer import catalogue
+from bookdozer import ratings_enrich
+from bookdozer import store
+from bookdozer.settings import reading_list
 def _seed_browse_catalog(tmp_path, monkeypatch):
-    import worker
-    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'booksmith.sqlite')
+    from bookdozer import worker
+    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'bookdozer.sqlite')
     monkeypatch.setattr(store, 'prepare_dirs', lambda: None)
     monkeypatch.setattr(catalogue, 'sync', lambda force=False: None)
     monkeypatch.setattr(worker, 'start', lambda: None)
@@ -55,7 +54,7 @@ def _seed_browse_catalog(tmp_path, monkeypatch):
     ]
     with store.db() as con:
         con.executemany(
-            '''INSERT INTO books(id,title,author,author_sort,series,series_index,path,formats,language,has_cover,added,description,rating,tags,publisher,pubdate,identifiers,want_to_read,priority_list)
+            '''INSERT INTO books(id,title,author,author_sort,series,series_index,path,formats,language,has_cover,added,description,rating,tags,publisher,pubdate,identifiers,want_list,priority_list)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
             books,
         )
@@ -103,7 +102,7 @@ def test_browse_community_ratings_precedence_dedupe_filters_and_sorting(tmp_path
     assert by_id[1]['rating_count'] == 520
     assert by_id[1]['calibre_rating'] == 4.0
     assert by_id[1]['estimated_hours'] == round(624 / 34.0, 1)
-    assert 'WantToRead' in by_id[1]['status_badges']
+    assert reading_list('want')['label'] in by_id[1]['status_badges']
 
     # Calibre fallback works cleanly on id=2 and id=3
     assert by_id[2]['display_rating'] == 5.0
@@ -127,7 +126,7 @@ def test_browse_community_ratings_precedence_dedupe_filters_and_sorting(tmp_path
     assert {b['id'] for b in catalogue.search(genre='epic_fantasy')['items']} == {3}
     assert {b['id'] for b in catalogue.search(length='short')['items']} == {5}
     assert {b['id'] for b in catalogue.search(era='classic')['items']} == {5}
-    assert {b['id'] for b in catalogue.search(shelf='want_to_read')['items']} == {1, 2}
+    assert {b['id'] for b in catalogue.search(shelf='want_list')['items']} == {1, 2}
     assert {b['id'] for b in catalogue.search(shelf='in_plex')['items']} == {2}
     assert {b['id'] for b in catalogue.search(shelf='unheard_gems')['items']} == {1, 5}
 
@@ -150,7 +149,7 @@ def test_browse_api_facets_and_surprise(tmp_path, monkeypatch):
         fdata = f.json()
         assert fdata['deduped'] is True
         assert fdata['shelves']['all'] == 4
-        assert fdata['shelves']['want_to_read'] == 2
+        assert fdata['shelves']['want_list'] == 2
         assert fdata['shelves']['in_plex'] == 1
         assert fdata['ratings']['community'] == 2
         assert any(g['id'] == 'scifi_space_opera' and g['count'] == 2 for g in fdata['genres'])
@@ -246,7 +245,7 @@ def test_new_acquisitions_visible_and_future_pubdate_demoted(tmp_path, monkeypat
     with store.db() as con:
         # id=6 added AFTER catalog_priority (max_id=5), plus id=7 with a bogus future year 3008
         con.executemany(
-            '''INSERT INTO books(id,title,author,author_sort,series,series_index,path,formats,language,has_cover,added,description,rating,tags,publisher,pubdate,identifiers,want_to_read,priority_list,supported)
+            '''INSERT INTO books(id,title,author,author_sort,series,series_index,path,formats,language,has_cover,added,description,rating,tags,publisher,pubdate,identifiers,want_list,priority_list,supported)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
             [
                 (
@@ -280,12 +279,14 @@ def test_new_acquisitions_visible_and_future_pubdate_demoted(tmp_path, monkeypat
 
 
 def test_goodreads_primary_audible_fallback_and_thin_upgrade(tmp_path, monkeypatch):
+    # Goodreads/Audible are opt-in (undocumented endpoints); this test enables them explicitly.
+    monkeypatch.setitem(ratings_enrich.CONFIG, 'ratings_sources', ['goodreads', 'audible', 'openlibrary'])
     monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'gr_enrich.sqlite')
     monkeypatch.setattr(store, 'prepare_dirs', lambda: None)
     store.init()
     with store.db() as con:
         con.executemany(
-            'INSERT INTO books(id,title,author,path,formats,identifiers,rating,want_to_read,supported) VALUES (?,?,?,?,?,?,?,?,?)',
+            'INSERT INTO books(id,title,author,path,formats,identifiers,rating,want_list,supported) VALUES (?,?,?,?,?,?,?,?,?)',
             [
                 (20, 'Staff Engineer', 'Will Larson', 'p20', '[]', '{}', 0, 10, 1),
                 (21, 'Iron Gold', 'Pierce Brown', 'p21', '[]', json.dumps({'isbn': '9780425285916'}), 0, 10, 1),
@@ -350,3 +351,23 @@ def test_goodreads_primary_audible_fallback_and_thin_upgrade(tmp_path, monkeypat
 
     # Re-selecting candidates skips already-upgraded books
     assert ratings_enrich._select_candidates(limit=10) == []
+
+
+def test_omnibox_suggest_groups_authors_series_tags_and_titles(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'suggest.sqlite')
+    monkeypatch.setattr(store, 'prepare_dirs', lambda: None)
+    store.init()
+    with store.db() as con:
+        rows = [(1, 'Dune', 'Frank Herbert', 'Dune Chronicles', '["Science fiction"]'),
+                (2, 'Dune Messiah', 'Frank Herbert', 'Dune Chronicles', '["Science fiction"]'),
+                (3, 'Mystery Road', 'Jane Doe', None, '["Mystery"]')]
+        for bid, title, author, series, tags in rows:
+            con.execute("INSERT INTO books(id,title,author,series,path,formats,tags,supported) VALUES (?,?,?,?,?,?,?,1)",
+                        (bid, title, author, series, f'p{bid}', '[{"format":"EPUB","name":"x"}]', tags))
+            con.execute('INSERT INTO book_search(rowid,title,author,series) VALUES (?,?,?,?)', (bid, title, author, series or ''))
+    result = catalogue.suggest('dune')
+    assert [s['name'] for s in result['series']] == ['Dune Chronicles'] and result['series'][0]['count'] == 2
+    assert [t['title'] for t in result['titles']][:2] == ['Dune', 'Dune Messiah']
+    assert catalogue.suggest('frank')['authors'] == [{'name': 'Frank Herbert', 'count': 2}]
+    tags_only = catalogue.suggest('#myst')
+    assert tags_only['tags'] == [{'tag': 'Mystery', 'count': 1}] and not tags_only['titles'] and not tags_only['authors']

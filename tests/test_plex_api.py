@@ -4,9 +4,7 @@ from xml.etree.ElementTree import fromstring
 
 import pytest
 
-import plex_delivery
-
-
+from bookdozer import plex_delivery
 def test_api_paginates_and_matches_exact_folder_not_titles_or_neighbors():
     server = Mock()
     server.query.side_effect = [

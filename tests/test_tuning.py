@@ -7,14 +7,14 @@ import pytest
 import soundfile as sf
 from fastapi.testclient import TestClient
 
-import app
-import extract
-import profiles
-import pronunciation
-import speech
-import store
-import worker
-from access import AccessControl
+from bookdozer import app
+from bookdozer import extract
+from bookdozer import profiles
+from bookdozer import pronunciation
+from bookdozer import speech
+from bookdozer import store
+from bookdozer import worker
+from bookdozer.access import AccessControl
 
 
 @pytest.fixture
@@ -141,7 +141,7 @@ def test_worker_pauses_at_blocks_not_technical_splits(db,monkeypatch,version):
     assert pauses[:-2]==[0]*(len(pauses)-2)
     assert pauses[-2:]==[.35,.9]
     finished=store.get_job(job['id'])
-    manifest=json.loads((Path(finished['output_path'])/'booksmith.json').read_text(encoding='utf-8'))
+    manifest=json.loads((Path(finished['output_path'])/'bookdozer.json').read_text(encoding='utf-8'))
     assert manifest['extraction_version']==version
 
 
@@ -163,7 +163,7 @@ def test_profile_and_preview_api_reject_silent_unsupported_controls(db,monkeypat
     monkeypatch.setattr(app.catalogue,'get',lambda *a,**kw:book)
     monkeypatch.setattr(app.catalogue,'source_file',lambda bid:source)
     with TestClient(app.app,base_url='http://localhost:8787',client=('127.0.0.1',50000)) as client:
-        headers={'X-Booksmith-Token':client.get('/api/config').json()['csrf']}
+        headers={'X-Bookdozer-Token':client.get('/api/config').json()['csrf']}
         assert client.post('/api/previews',json={'direction':'whisper angrily'},headers=headers).status_code==422
         saved=client.post('/api/profiles',json={'name':'Evening','options':{'voice':'bf_emma','pause_mode':'paragraph'}},headers=headers).json()
         req={**saved['options'],'profile_id':saved['id'],'profile_revision':saved['revision'],'book_id':1}

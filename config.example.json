@@ -1,0 +1,39 @@
+{
+  "_comment": "Copy to config.local.json and edit. Every key is optional; unset keys use the defaults in bookdozer/settings.py. Any key can also be set with an environment variable BOOKDOZER_<KEY>.",
+  "library_name": "Your Library",
+  "host": "127.0.0.1",
+  "port": 8787,
+  "runtime_root": "~/.bookdozer",
+
+  "library_type": "calibre",
+  "library_root": "/path/to/Calibre Library",
+
+  "delivery": "folder",
+  "output_root": "/path/to/Audiobooks",
+
+  "plex_url": "http://127.0.0.1:32400",
+  "plex_section": null,
+  "plex_token": "",
+  "plex_output_root": "",
+
+  "abs_url": "",
+  "abs_token": "",
+  "abs_library_id": "",
+
+  "calibre_container": "",
+  "calibre_write_back": false,
+
+  "speech_backend": "cpu",
+  "cpu_threads": 6,
+  "contextual_pauses": false,
+
+  "allowed_hosts": ["localhost"],
+  "allowed_networks": ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7"],
+
+  "reading_lists": {
+    "want": {"column": "want_to_read", "label": "Want to Read"},
+    "priority": {"column": "priority", "label": "Priority"}
+  },
+  "ratings_sources": ["openlibrary"],
+  "gpu_guard": {"type": "none"}
+}

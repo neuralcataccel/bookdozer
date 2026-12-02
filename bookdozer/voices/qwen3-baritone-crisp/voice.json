@@ -1,0 +1,8 @@
+{
+  "id": "qwen3-baritone-crisp",
+  "name": "Crisp Broadcast Baritone (44yo \u00b7 Sci-Fi / Non-Fiction)",
+  "instruct": "A 44-year-old American male documentary and audiobook narrator with a steady low-mid baritone voice. Neutral General American accent, crisp broadcast-studio diction, alert, authoritative, zero theatricality.",
+  "ref_text": "The wind shifted just before sundown, carrying the cold scent of pine and iron down from the ridge. He paused beside the stone wall, checked his compass, and listened carefully to the quiet valley below.",
+  "sample_rate": 24000,
+  "model": "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+}

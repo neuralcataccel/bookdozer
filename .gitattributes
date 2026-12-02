@@ -9,3 +9,10 @@
 *.txt text eol=lf
 *.lock text eol=lf
 *.ps1 text eol=crlf
+*.yml text eol=lf
+*.toml text eol=lf
+Dockerfile* text eol=lf
+LICENSE text eol=lf
+# Voice anchor files are hashed/compared byte-for-byte.
+bookdozer/voices/** -text
+deploy/docker/*.sh text eol=lf

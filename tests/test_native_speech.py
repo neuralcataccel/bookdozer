@@ -7,13 +7,11 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-import native_speech
-import speech
-from speech_engines import native_descriptor
-import store
-import worker
-
-
+from bookdozer import native_speech
+from bookdozer import speech
+from bookdozer.speech_engines import native_descriptor
+from bookdozer import store
+from bookdozer import worker
 def options(native=False):
     result={'voice':'am_eric','style':'natural','pace':1,'skip_notes':True,'skip_frontmatter':True}
     if native:result['_engine']=native_descriptor(speech.CONFIG['model_sha256'],speech.CONFIG['voices_sha256'])
@@ -193,3 +191,20 @@ def test_transport_distinguishes_busy_resources_from_invalid_input(monkeypatch,s
     monkeypatch.setattr(native_speech,'connection',lambda:{'url':'http://127.0.0.1:18790','token':'test-only'})
     monkeypatch.setattr(native_speech.requests,'Session',Session)
     with pytest.raises(expected):native_speech.call('/render',{})
+
+
+def test_native_url_override_for_containers(tmp_path, monkeypatch):
+    path = tmp_path / 'client.json'
+    path.write_text(json.dumps({'url': 'http://127.0.0.1:18790', 'token': 't'}), encoding='utf-8')
+    monkeypatch.setitem(native_speech.CONFIG, 'native_connection_file', str(path))
+    monkeypatch.setitem(native_speech.CONFIG, 'native_url', 'http://host.docker.internal:18790/')
+    assert native_speech.connection() == {'url': 'http://host.docker.internal:18790', 'token': 't'}
+
+
+def test_frigate_http_guard(monkeypatch):
+    import io
+    from bookdozer import gpu_guard
+    body = json.dumps({'cameras': {'a': {'skipped_fps': 1.5}, 'b': {'skipped_fps': 0}}}).encode()
+    monkeypatch.setattr('urllib.request.urlopen', lambda url, timeout: io.BytesIO(body))
+    assert gpu_guard._probe({'type': 'frigate_http', 'url': 'http://frigate:5000/api/stats'}) is True
+    assert gpu_guard._probe({'type': 'frigate_http', 'max_skipped_fps': 1}) is False

@@ -3,15 +3,15 @@ from pathlib import Path
 
 import pytest
 
-import annotations
-import catalogue
-import extract
-import jev_client
-import occurrence_phones
-import retention
-import speech
-import store
-import worker
+from bookdozer import annotations
+from bookdozer import catalogue
+from bookdozer import extract
+from bookdozer import jev_client
+from bookdozer import occurrence_phones
+from bookdozer import retention
+from bookdozer import speech
+from bookdozer import store
+from bookdozer import worker
 from test_chapters import make_book
 
 
@@ -297,7 +297,7 @@ def test_book_worker_keeps_approved_occurrence_provenance_in_plan_and_delivery(l
     worker.STOP.clear();worker.process_book(store.claim_next())
     finished=store.get_job(request['id']);assert finished['status']=='awaiting_plex'
     plan=json.loads((annotations.WORK/request['id']/'reading-plan.json').read_text(encoding='utf-8'))
-    manifest=json.loads((Path(finished['output_path'])/'booksmith.json').read_text(encoding='utf-8'))
+    manifest=json.loads((Path(finished['output_path'])/'bookdozer.json').read_text(encoding='utf-8'))
     assert plan['profile']['context_pronunciations']['occurrences'][0]['choice']=='past'
     outcomes=[o for c in manifest['render_index']['chapters'] for p in c['chunks'] for o in p.get('pronunciations',[])]
     assert outcomes==[{'id':row['id'],'status':'applied'}]
@@ -306,8 +306,8 @@ def test_book_worker_keeps_approved_occurrence_provenance_in_plan_and_delivery(l
 
 
 def test_review_api_requires_auth_csrf_and_preserves_explicit_approval_boundary(library,monkeypatch):
-    import app
-    from access import AccessControl
+    from bookdozer import app
+    from bookdozer.access import AccessControl
     from fastapi.testclient import TestClient
     book,options,_=library
     monkeypatch.setattr(catalogue,'get',lambda *a,**k:book)
@@ -318,7 +318,7 @@ def test_review_api_requires_auth_csrf_and_preserves_explicit_approval_boundary(
     with TestClient(app.app,base_url='http://localhost:8787',client=('127.0.0.1',50000)) as client:
         assert client.get('/api/books/7/context-pronunciations').status_code==401
         monkeypatch.setattr(app,'AUTH',AccessControl(settings={}))
-        headers={'X-Booksmith-Token':client.get('/api/config').json()['csrf']}
+        headers={'X-Bookdozer-Token':client.get('/api/config').json()['csrf']}
         assert client.post('/api/books/7/context-pronunciations',json={}).status_code==403
         assert client.post('/api/books/7/context-pronunciations',json={'voice':'am_eric'},headers=headers).status_code==202
         worker.run_job(store.claim_next())

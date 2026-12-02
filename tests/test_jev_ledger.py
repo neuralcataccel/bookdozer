@@ -3,11 +3,11 @@ import time
 
 import pytest
 
-import jev_client
-import jev_ledger
-import annotations
-import store
-from reading_plan import digest
+from bookdozer import jev_client
+from bookdozer import jev_ledger
+from bookdozer import annotations
+from bookdozer import store
+from bookdozer.reading_plan import digest
 from test_annotations import library, response
 
 

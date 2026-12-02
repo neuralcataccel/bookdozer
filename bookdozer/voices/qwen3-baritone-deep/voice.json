@@ -1,0 +1,8 @@
+{
+  "id": "qwen3-baritone-deep",
+  "name": "Deep Bass-Baritone (52yo \u00b7 Dark Fantasy / Thriller)",
+  "instruct": "A 52-year-old American male audiobook narrator with a deep, resonant bass-baritone voice and subtle weathered texture. Neutral General American accent, calm commanding gravitas, unhurried dramatic pacing, clean studio recording.",
+  "ref_text": "The wind shifted just before sundown, carrying the cold scent of pine and iron down from the ridge. He paused beside the stone wall, checked his compass, and listened carefully to the quiet valley below.",
+  "sample_rate": 24000,
+  "model": "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+}

@@ -1,0 +1,36 @@
+# Bookdozer — NVIDIA GPU image: Qwen3-TTS 1.7B narrators, Kokoro, Whisper QA, and the Colab batch tooling.
+# Needs the NVIDIA Container Toolkit (or Docker Desktop + WSL2 GPU) and >= 8 GB VRAM (12 GB+ recommended).
+# CUDA comes from the PyTorch cu126 wheels; the NVIDIA runtime supplies the driver.
+FROM python:3.12-slim
+
+ARG DOCKER_CLI_VERSION=27.3.1
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ffmpeg libsndfile1 tini sox curl ca-certificates unzip git \
+ && curl -fsSL "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_CLI_VERSION}.tgz" \
+    | tar -xz -C /usr/local/bin --strip-components=1 docker/docker \
+ && curl -fsSL https://rclone.org/install.sh | bash \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY requirements.lock ./
+RUN pip install --no-cache-dir -r requirements.lock \
+ && pip install --no-cache-dir torch==2.7.1 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cu126 \
+ && pip install --no-cache-dir qwen-tts==0.1.1 transformers==4.57.3 accelerate==1.12.0 librosa \
+    faster-whisper==1.2.1 av==16.1.0 ctranslate2==4.8.3 \
+    "google-colab-cli @ git+https://github.com/googlecolab/google-colab-cli@f7a72a3abd1f1fafa7ababed1c9e693e1c2057f1"
+COPY pyproject.toml README.md LICENSE ./
+COPY bookdozer ./bookdozer
+COPY deploy/docker/entrypoint.sh /usr/local/bin/bookdozer-entrypoint
+RUN pip install --no-cache-dir --no-deps . \
+ && chmod 0755 /usr/local/bin/bookdozer-entrypoint \
+ && mkdir -p /data /books /audiobooks
+
+COPY deploy/docker/defaults-gpu.json /app/container-defaults.json
+ENV BOOKDOZER_DEFAULTS_FILE=/app/container-defaults.json \
+    HOME=/data \
+    PYTHONUNBUFFERED=1
+
+VOLUME ["/data"]
+EXPOSE 8787
+ENTRYPOINT ["tini", "--", "bookdozer-entrypoint", "bookdozer"]
+CMD ["serve", "--log-stdout"]

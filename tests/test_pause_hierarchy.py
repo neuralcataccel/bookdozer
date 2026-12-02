@@ -69,7 +69,7 @@ def test_same_quiet_gap_cannot_receive_two_independent_topups():
 
 
 def test_two_pass_journal_is_resumable_and_unknown_preserves_engine(tmp_path,monkeypatch):
-    import jev_client
+    from bookdozer import jev_client
     sent=[]
     def fake(payload,owner,choices):
         sent.append(payload)

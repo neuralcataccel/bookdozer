@@ -6,15 +6,13 @@ import time
 from types import SimpleNamespace
 from fastapi.testclient import TestClient
 
-import app
-import catalogue
-import colab_runner
-import store
-
-
+from bookdozer import app
+from bookdozer import catalogue
+from bookdozer import colab_runner
+from bookdozer import store
 def _seed_runner_env(tmp_path, monkeypatch):
-    import worker
-    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'booksmith.sqlite')
+    from bookdozer import worker
+    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'bookdozer.sqlite')
     monkeypatch.setattr(store, 'prepare_dirs', lambda: None)
     monkeypatch.setattr(catalogue, 'sync', lambda force=False: None)
     monkeypatch.setattr(worker, 'start', lambda: None)
@@ -38,7 +36,7 @@ def _seed_runner_env(tmp_path, monkeypatch):
             (
                 'job1', 101, 'ek1', '101', 'Test Space Novel', 'Jane Author',
                 'qwen3-baritone-crisp', 'scifi_space_opera', 'queued', 90.0,
-                str(pkt), 'gdrive:BooksmithBatch/queue/job1',
+                str(pkt), 'gdrive:BookdozerBatch/queue/job1',
                 0, 5, 0.0, 0.0, '{}', None, now, now,
             ),
         )
@@ -83,10 +81,10 @@ def test_colab_runner_end_to_end_and_auto_stop(tmp_path, monkeypatch):
         return SimpleNamespace(returncode=0, stdout='ok', stderr='')
 
     def fake_exec(script, timeout=0, on_line=None):
-        kind = 'setup' if 'BOOKSMITH_SETUP_OK' in script else ('clean' if 'BOOKSMITH_CLEAN_OK' in script else 'run_one')
+        kind = 'setup' if 'BOOKDOZER_SETUP_OK' in script else ('clean' if 'BOOKDOZER_CLEAN_OK' in script else 'run_one')
         events.append(('exec', kind))
         if kind == 'run_one' and on_line:
-            on_line('BOOKSMITH_PROGRESS ' + json.dumps({
+            on_line('BOOKDOZER_PROGRESS ' + json.dumps({
                 'job_id': 'job1', 'chapters_done': 3, 'chapters_total': 5,
                 'chapter_title': 'Chapter 3', 'audio_seconds': 620.0, 'realtime_factor': 8.5,
             }))
@@ -129,8 +127,8 @@ def test_colab_runner_end_to_end_and_auto_stop(tmp_path, monkeypatch):
     assert cur['error'] is None
     assert len(ingested_dirs) == 1
     assert ('new', 'L4') in events
-    assert ('upload', 'content/booksmith-bootstrap.tar.gz') in events
-    assert ('upload', 'content/booksmith-current-packet.json.gz') in events
+    assert ('upload', 'content/bookdozer-bootstrap.tar.gz') in events
+    assert ('upload', 'content/bookdozer-current-packet.json.gz') in events
     assert events[-1] == ('stop',)
 
 
@@ -181,7 +179,7 @@ def test_colab_runner_parallel_workers_claim_distinct_books(tmp_path, monkeypatc
             (
                 'job2', 102, 'ek2', '102', 'Second Novel', 'John Author',
                 'qwen3-baritone-warm', 'general_fiction', 'queued', 85.0,
-                str(pkt2), 'gdrive:BooksmithBatch/queue/job2',
+                str(pkt2), 'gdrive:BookdozerBatch/queue/job2',
                 0, 4, 0.0, 0.0, '{}', None, now, now,
             ),
         )
@@ -209,9 +207,9 @@ def test_colab_runner_parallel_workers_claim_distinct_books(tmp_path, monkeypatc
         return SimpleNamespace(returncode=0, stdout='ok', stderr='')
 
     def fake_exec(script, timeout=0, on_line=None):
-        if 'BOOKSMITH_BOOK_OK' in script and on_line:
+        if 'BOOKDOZER_BOOK_OK' in script and on_line:
             jid = 'job2' if "'job2'" in script else 'job1'
-            on_line('BOOKSMITH_PROGRESS ' + json.dumps({
+            on_line('BOOKDOZER_PROGRESS ' + json.dumps({
                 'job_id': jid, 'chapters_done': 2, 'chapters_total': 4,
                 'chapter_title': 'Midpoint', 'audio_seconds': 300.0, 'realtime_factor': 3.7,
             }))

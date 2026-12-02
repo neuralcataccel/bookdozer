@@ -5,8 +5,8 @@ from xml.etree.ElementTree import fromstring
 
 import pytest
 
-import plex_delivery
-from qa_novel import choose_samples, compare_transcript, verify_final, words
+from bookdozer import plex_delivery
+from bookdozer.qa_novel import choose_samples, compare_transcript, verify_final, words
 
 
 def test_audit_samples_cover_each_chapter_and_numbers_without_duplicate_chunks():

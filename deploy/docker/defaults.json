@@ -1,0 +1,9 @@
+{
+  "_comment": "Container defaults. A saved /data/config.json and BOOKDOZER_* variables override these.",
+  "host": "0.0.0.0",
+  "port": 8787,
+  "runtime_root": "/data",
+  "library_root": "/books",
+  "output_root": "/audiobooks",
+  "auto_download_models": true
+}

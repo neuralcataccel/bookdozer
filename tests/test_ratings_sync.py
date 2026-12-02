@@ -6,21 +6,19 @@ from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
-import abs_metadata
-import app as booksmith_app
-import catalogue
-import plex_delivery
-import ratings_sync
-import store
-import worker
-
-
+from bookdozer import abs_metadata
+from bookdozer import app as bookdozer_app
+from bookdozer import catalogue
+from bookdozer import plex_delivery
+from bookdozer import ratings_sync
+from bookdozer import store
+from bookdozer import worker
 def _seed_book(con, bid=101, title='Project Hail Mary', author='Andy Weir',
                cal_rating=None, comm_avg=4.52, comm_count=1280, source='openlibrary'):
     con.execute(
         '''INSERT OR REPLACE INTO books
            (id, title, author, author_sort, series, series_index, tags, formats, has_cover,
-            path, description, publisher, pubdate, added, rating, identifiers, want_to_read, priority_list)
+            path, description, publisher, pubdate, added, rating, identifiers, want_list, priority_list)
            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
         (
             bid, title, author, 'Weir, Andy', None, None,
@@ -63,8 +61,8 @@ def test_abs_metadata_includes_native_half_star_rating():
     meta = abs_metadata.build_abs_metadata(manifest, book=book)
     assert meta['rating'] == 4.5
     assert 'Community rating: 4.52★ (1,280 ratings · Open Library)' in meta['description']
-    assert meta['booksmith']['rating_avg'] == 4.52
-    assert meta['booksmith']['rating_count'] == 1280
+    assert meta['bookdozer']['rating_avg'] == 4.52
+    assert meta['bookdozer']['rating_count'] == 1280
 
     # Calling again with an already-annotated summary does not duplicate the rating line
     manifest2 = {**manifest, 'summary': meta['description']}
@@ -73,7 +71,7 @@ def test_abs_metadata_includes_native_half_star_rating():
 
 
 def test_backup_and_sync_calibre_ratings_idempotent(tmp_path, monkeypatch):
-    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'booksmith.db')
+    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'bookdozer.db')
     monkeypatch.setattr(store, 'prepare_dirs', lambda: None)
     store.init()
     with store.db() as con:
@@ -133,7 +131,7 @@ def test_backup_and_sync_calibre_ratings_idempotent(tmp_path, monkeypatch):
 
 
 def test_sync_audiobookshelf_ratings_creates_and_updates(tmp_path, monkeypatch):
-    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'booksmith.db')
+    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'bookdozer.db')
     monkeypatch.setattr(store, 'prepare_dirs', lambda: None)
     store.init()
     with store.db() as con:
@@ -153,7 +151,7 @@ def test_sync_audiobookshelf_ratings_creates_and_updates(tmp_path, monkeypatch):
         'audio_seconds': 3600.0,
         'tracks': [{'chapter': 'Ch 1', 'audio_seconds': 600.0}],
     }
-    (book_dir / 'booksmith.json').write_text(json.dumps(manifest), encoding='utf-8')
+    (book_dir / 'bookdozer.json').write_text(json.dumps(manifest), encoding='utf-8')
 
     # First run creates metadata.json with rating 4.5
     r1 = ratings_sync.sync_audiobookshelf_ratings(output_root=out_root)
@@ -179,7 +177,7 @@ def test_sync_audiobookshelf_ratings_creates_and_updates(tmp_path, monkeypatch):
 
 
 def test_sync_plex_ratings_and_confirm_import(tmp_path, monkeypatch):
-    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'booksmith.db')
+    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'bookdozer.db')
     monkeypatch.setattr(store, 'prepare_dirs', lambda: None)
     store.init()
     with store.db() as con:
@@ -231,7 +229,7 @@ def test_sync_plex_ratings_and_confirm_import(tmp_path, monkeypatch):
 
 
 def test_plex_confirm_import_applies_community_rating(tmp_path, monkeypatch):
-    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'booksmith.db')
+    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'bookdozer.db')
     monkeypatch.setattr(store, 'prepare_dirs', lambda: None)
     store.init()
     with store.db() as con:
@@ -247,7 +245,7 @@ def test_plex_confirm_import_applies_community_rating(tmp_path, monkeypatch):
         'summary': 'A lone astronaut wakes up.',
         'tracks': [{'file': '001.mp3'}],
     }
-    (out_dir / 'booksmith.json').write_text(json.dumps(manifest), encoding='utf-8')
+    (out_dir / 'bookdozer.json').write_text(json.dumps(manifest), encoding='utf-8')
 
     class FakeAlbum:
         def __init__(self):
@@ -290,7 +288,7 @@ def test_plex_confirm_import_applies_community_rating(tmp_path, monkeypatch):
 
 
 def test_sync_ratings_api_and_facets(tmp_path, monkeypatch):
-    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'booksmith.db')
+    monkeypatch.setattr(store, 'DB_PATH', tmp_path / 'bookdozer.db')
     monkeypatch.setattr(store, 'prepare_dirs', lambda: None)
     store.init()
     with store.db() as con:
@@ -299,7 +297,7 @@ def test_sync_ratings_api_and_facets(tmp_path, monkeypatch):
     monkeypatch.setattr(catalogue, 'sync', lambda *a, **kw: None)
     monkeypatch.setattr(worker, 'start', lambda: None)
     monkeypatch.setattr(worker, 'stop', lambda: None)
-    monkeypatch.setattr(booksmith_app.AUTH, 'enabled', False)
+    monkeypatch.setattr(bookdozer_app.AUTH, 'enabled', False)
     called = {}
     monkeypatch.setattr(
         ratings_sync,
@@ -309,7 +307,7 @@ def test_sync_ratings_api_and_facets(tmp_path, monkeypatch):
         ),
     )
 
-    with TestClient(booksmith_app.app, base_url='http://127.0.0.1:8787', client=('127.0.0.1', 50000)) as client:
+    with TestClient(bookdozer_app.app, base_url='http://127.0.0.1:8787', client=('127.0.0.1', 50000)) as client:
         csrf = store.meta('csrf', 'test-token')
         f = client.get('/api/books/facets')
         assert f.status_code == 200
@@ -319,7 +317,7 @@ def test_sync_ratings_api_and_facets(tmp_path, monkeypatch):
 
         resp = client.post(
             '/api/catalogue/sync-ratings?limit=250',
-            headers={'x-booksmith-token': csrf},
+            headers={'x-bookdozer-token': csrf},
         )
         assert resp.status_code == 202
         assert resp.json()['started'] is True

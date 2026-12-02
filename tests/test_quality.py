@@ -5,10 +5,10 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-import quality
-from qa_novel import audio_screen, compare_transcript
-import store
-import worker
+from bookdozer import quality
+from bookdozer.qa_novel import audio_screen, compare_transcript
+from bookdozer import store
+from bookdozer import worker
 from test_repair import parent_edition
 
 
@@ -68,8 +68,8 @@ def test_silence_repetition_and_high_similarity_truncation_are_distinct_flags(tm
 
 
 def test_quality_audio_route_is_scoped_and_rechecks_final_hash(edition,monkeypatch):
-    import app
-    from access import AccessControl
+    from bookdozer import app
+    from bookdozer.access import AccessControl
     from fastapi.testclient import TestClient
     monkeypatch.setattr(app,'AUTH',AccessControl(settings={}))
     monkeypatch.setattr(app.catalogue,'sync',lambda *a,**k:None)
@@ -77,7 +77,7 @@ def test_quality_audio_route_is_scoped_and_rechecks_final_hash(edition,monkeypat
     monkeypatch.setattr(worker,'stop',lambda:None)
     jid=edition[0]['id']
     with TestClient(app.app,base_url='http://localhost:8787',client=('127.0.0.1',50000)) as client:
-        token=client.get('/api/config').json()['csrf'];headers={'X-Booksmith-Token':token}
+        token=client.get('/api/config').json()['csrf'];headers={'X-Bookdozer-Token':token}
         assert client.post(f'/api/jobs/{jid}/quality').status_code==403
         assert client.post(f'/api/jobs/{jid}/quality',headers=headers).status_code==202
         response=client.get(f'/api/jobs/{jid}/quality-audio?chapter=0',headers={'Range':'bytes=100-199'})
