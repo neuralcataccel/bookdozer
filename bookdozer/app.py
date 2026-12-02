@@ -658,7 +658,7 @@ def convert(payload: BookRequest):
             raise ValueError('Book not found.')
         source = catalogue.source_file(payload.book_id)
         if source.stat().st_size > 200 * 1024 * 1024:
-            raise ValueError('This ebook is too large for the proof of concept.')
+            raise ValueError('This ebook is too large to convert.')
         with source.open('rb') as stream:
             options['source_sha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
         options=profiles.resolve(options,b)

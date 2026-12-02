@@ -34,7 +34,7 @@ bookdozer = "bookdozer.cli:main"
 packages = ["bookdozer"]
 
 [tool.setuptools.package-data]
-bookdozer = ["web/*", "voices/*/*"]
+bookdozer = ["web/*", "web/fonts/*", "voices/*/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

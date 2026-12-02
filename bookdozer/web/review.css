@@ -1,19 +1,19 @@
 .review-dialog{border:1px solid var(--line);border-radius:9px;background:#fbfaf5;color:var(--ink);padding:0;width:min(760px,calc(100% - 30px));max-height:90dvh;overflow:hidden}
 .review-dialog[open]{display:flex;flex-direction:column}
-.review-dialog::backdrop{background:#0a191888}
+.review-dialog::backdrop{background:#0d0e1088}
 .review-scroll{overflow:auto;min-height:0;flex:1;padding:25px;overscroll-behavior:contain}
 .review-scroll>h2{font-family:var(--serif);font-size:27px;margin:12px 0}
 .review-scroll .drawer-top{position:sticky;top:-25px;z-index:3;background:#fbfaf5;padding:8px 0}
-.review-dialog p{font-size:12px;line-height:1.7;color:#65765b}
+.review-dialog p{font-size:12px;line-height:1.7;color:#706b61}
 .review-dialog .field-label{margin-top:20px}
 .review-dialog .icon-button{min-width:44px;min-height:44px}
 .review-actions{display:flex;gap:9px;flex-wrap:wrap;align-items:center;margin:13px 0}
 .review-actions button{min-height:44px}
 .pronunciation-card,.quality-passage{border:1px solid var(--line);border-radius:7px;background:#fffefa;padding:18px;margin:18px 0;overflow-wrap:anywhere}
 .pronunciation-card h3,.quality-passage h3{font-family:var(--serif);font-size:21px;margin:0 0 10px}
-.pronunciation-card h3 small{font:11px system-ui,sans-serif;display:block;margin-top:6px;color:#71825e}
-.pronunciation-card blockquote,.quality-passage blockquote{font-family:var(--serif);font-size:18px;line-height:1.65;margin:14px 0;padding:0 0 0 13px;border-left:2px solid #c3ccac;white-space:pre-wrap}
-.pronunciation-card mark{background:#e3e8b5;color:#294329;padding:1px 3px;border-radius:3px}
+.pronunciation-card h3 small{font:11px system-ui,sans-serif;display:block;margin-top:6px;color:#7a7366}
+.pronunciation-card blockquote,.quality-passage blockquote{font-family:var(--serif);font-size:18px;line-height:1.65;margin:14px 0;padding:0 0 0 13px;border-left:2px solid #c5bfb3;white-space:pre-wrap}
+.pronunciation-card mark{background:#ddd3c0;color:#3b3831;padding:1px 3px;border-radius:3px}
 .review-player{flex-shrink:0;border-top:1px solid var(--line);margin:0;padding:10px 25px 18px;background:#fbfaf5}
 .review-player p{margin:0 0 7px}
 .review-player audio{width:100%;height:42px}

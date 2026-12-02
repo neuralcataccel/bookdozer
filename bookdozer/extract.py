@@ -74,7 +74,7 @@ def load_epub(path):
     with zipfile.ZipFile(path) as archive:
         infos = archive.infolist()
         if len(infos) > 15000 or sum(i.file_size for i in infos) > 500 * 1024 * 1024:
-            raise ValueError('This EPUB is too large for the proof of concept.')
+            raise ValueError('This EPUB is too large to convert.')
         if 'META-INF/encryption.xml' in archive.namelist():
             encryption = archive.read('META-INF/encryption.xml')
             # Obfuscated fonts are common and do not mean the book text is DRM protected.

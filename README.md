@@ -6,6 +6,7 @@
 Browse your Calibre library (or any folder of EPUBs), pick a narrator, and get <code>.m4b</code> + chapter MP3s in Audiobookshelf, Plex, or a plain folder.</p>
 
 <p align="center">
+<a href="https://neuralcataccel.github.io/bookdozer/#intro"><b>▶ Intro video</b></a> ·
 <a href="https://neuralcataccel.github.io/bookdozer/"><b>Website</b></a> ·
 <a href="https://neuralcataccel.github.io/bookdozer/listen/"><b>Listen to samples</b></a> ·
 <a href="#quick-start">Quick start</a> ·
@@ -13,6 +14,8 @@ Browse your Calibre library (or any folder of EPUBs), pick a narrator, and get <
 <a href="docs/configuration.md">Configuration</a> ·
 <a href="docs/colab.md">Colab GPU batches</a>
 </p>
+
+<p align="center"><a href="https://neuralcataccel.github.io/bookdozer/#intro"><img src="docs/assets/bookdozer-intro-play.jpg" alt="Watch the 40-second Bookdozer intro" width="880"></a></p>
 
 <p align="center"><img src="docs/assets/bookdozer-demo.gif" alt="Bookdozer demo: browsing the catalog, searching by tag and author, opening a book, previewing a narrator and queueing an audiobook" width="880"></p>
 

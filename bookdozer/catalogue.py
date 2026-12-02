@@ -701,7 +701,7 @@ def source_file(bid):
                     return p
     if any(f['format'] in SUPPORTED for f in records):
         raise ValueError('The catalog entry exists, but its ebook file could not be found.')
-    raise ValueError('This proof of concept supports EPUB, MOBI, AZW3 and TXT. PDF/OCR comes later.')
+    raise ValueError('Bookdozer converts EPUB, MOBI, AZW3 and TXT. PDF is not supported yet.')
 
 
 def cover_path(bid):

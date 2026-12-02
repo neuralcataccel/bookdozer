@@ -10,12 +10,14 @@ hide:
 
 <p class="tagline">Your ebook library becomes your audiobook library: chaptered, tagged and narrated on your own hardware, delivered to Audiobookshelf, Plex or a folder.</p>
 
-[Listen to samples](listen.md){ .md-button .md-button--primary }
+[▶ Watch the intro (40s)](#intro){ .md-button .md-button--primary }
+[Listen to samples](listen.md){ .md-button }
 [Quick start](quickstart.md){ .md-button }
 
 </div>
 
-<video class="shot" src="assets/bookdozer-demo.mp4" poster="images/catalog.png" autoplay muted loop playsinline width="100%" aria-label="Bookdozer demo"></video>
+<video id="intro" class="shot" src="assets/bookdozer-intro.mp4" poster="assets/bookdozer-intro.jpg" controls preload="metadata" playsinline width="100%" aria-label="Bookdozer: 40-second intro, narrated by Bookdozer's own Qwen3 voice"></video>
+<p class="caption">The voiceover is Bookdozer's own Qwen3-TTS baritone. <a href="assets/bookdozer-intro.mp4" download>Download the MP4</a></p>
 
 ## Built for whole libraries
 
@@ -34,6 +36,10 @@ Most ebook-to-audio tools turn one EPUB into one long MP3. Bookdozer runs a hous
 <div><strong>Batch on Colab</strong>One to four Colab GPUs drain your queue overnight. Progress is checkpointed per chapter, finished books are ingested after verification, and the GPUs shut down when the queue is empty.</div>
 <div><strong>Yours, at home</strong>No cloud narration and no accounts. An optional household login, and a DRM-free, personal-use design.</div>
 </div>
+
+## A minute in the app
+
+<video class="shot" src="assets/bookdozer-demo.mp4" poster="images/catalog.png" autoplay muted loop playsinline width="100%" aria-label="Bookdozer demo: browsing, searching, opening a book and queueing an audiobook"></video>
 
 ## One command to try it
 
