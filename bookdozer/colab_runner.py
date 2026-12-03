@@ -31,9 +31,17 @@ from bookdozer import store
 from bookdozer.settings import CONFIG, PACKAGE, RUNTIME
 
 SESSION_NAME = 'bookdozer'
-ALLOWED_GPUS = ('A100', 'L4', 'T4', 'H100')
+ALLOWED_GPUS = ('A100', 'L4', 'T4', 'H100', 'LOCAL')
 DEFAULT_GPU = 'A100'
 MAX_WORKERS = 4
+SETUP_TIMEOUT_SEC = 300
+MAX_SETUP_ATTEMPTS = 2
+ALLOC_COOLDOWN_SEC = 600.0
+REPROVISION_COOLDOWN_SEC = 120.0
+MAX_BOOK_ATTEMPTS = 2
+MAX_CONSEC_VM_FAILURES = 6
+CU_LOW_WATERMARK = 5.0
+LOCAL_FALLBACK_META_KEY = 'colab_local_fallback'
 
 _LOCK = threading.Lock()
 _CLAIM_LOCK = threading.Lock()
@@ -75,14 +83,17 @@ for sub in ('code', 'voices', 'queue', 'work', 'done', 'models', 'out'):
 assert torch.cuda.is_available(), 'Colab session has no CUDA GPU attached!'
 gpu_name = torch.cuda.get_device_name(0)
 vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-auto_bs = 28 if vram_gb >= 70 else (20 if vram_gb >= 38 else (12 if vram_gb >= 20 else 6))
+auto_bs = 48 if vram_gb >= 70 else (36 if vram_gb >= 38 else (24 if vram_gb >= 20 else 10))
+print(f'BOOKDOZER_SETUP_STEP gpu={gpu_name} vram_gb={vram_gb:.1f}', flush=True)
 
 if importlib.util.find_spec('qwen_tts') is None or importlib.util.find_spec('mutagen') is None or importlib.util.find_spec('faster_whisper') is None:
+    print('BOOKDOZER_SETUP_STEP pip_install', flush=True)
     subprocess.run(
         [sys.executable, '-m', 'pip', 'install', '-q', 'qwen-tts', 'soundfile', 'mutagen', 'faster-whisper', 'huggingface_hub'],
         check=True,
     )
 if shutil.which('ffmpeg') is None:
+    print('BOOKDOZER_SETUP_STEP apt_ffmpeg', flush=True)
     subprocess.run(['apt-get', '-qq', 'update'], check=True)
     subprocess.run(['apt-get', '-qq', 'install', '-y', 'ffmpeg'], check=True)
 
@@ -110,7 +121,7 @@ for d in (queue_dir, work_dir, done_dir, models_dir, voices_dir, out_dir, hf_cac
     d.mkdir(parents=True, exist_ok=True)
 
 vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-auto_bs = 28 if vram_gb >= 70 else (20 if vram_gb >= 38 else (12 if vram_gb >= 20 else 6))
+auto_bs = 48 if vram_gb >= 70 else (36 if vram_gb >= 38 else (24 if vram_gb >= 20 else 10))
 
 for p in list(queue_dir.iterdir()):
     shutil.rmtree(p, ignore_errors=True)
@@ -130,7 +141,7 @@ cmd = [
     '--backend', 'auto',
     '--batch-size', str(auto_bs),
     '--max-books', '1',
-    '--max-hours', '20.0',
+    '--max-hours', '48.0',
 ]
 if whisper_model:
     cmd += ['--whisper-model', whisper_model]
@@ -404,7 +415,8 @@ def _exec_remote_script(script_text, timeout=72000, on_line=None, session_name=S
         tf.write(script_text)
         tmp_path = Path(tf.name)
     try:
-        cmd = [cli, 'exec', '-s', session_name, '--timeout', '0', '-f', str(tmp_path)]
+        cli_timeout = str(max(1, int(timeout))) if (timeout and timeout <= 3600) else '0'
+        cmd = [cli, 'exec', '-s', session_name, '--timeout', cli_timeout, '-f', str(tmp_path)]
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -416,22 +428,49 @@ def _exec_remote_script(script_text, timeout=72000, on_line=None, session_name=S
             env=_cli_env(),
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         )
+        timed_out = threading.Event()
+        watchdog = None
+        if timeout and timeout > 0:
+            def _on_timeout():
+                timed_out.set()
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            watchdog = threading.Timer(float(timeout), _on_timeout)
+            watchdog.daemon = True
+            watchdog.start()
+
         lines = []
         started = time.monotonic()
         assert proc.stdout is not None
-        for raw in proc.stdout:
-            line = raw.rstrip('\r\n')
-            lines.append(line)
-            if len(lines) > 200:
-                lines = lines[-200:]
-            if on_line:
-                try:
-                    on_line(line)
-                except Exception:
-                    pass
-            if timeout and (time.monotonic() - started) > timeout:
-                proc.kill()
-                raise TimeoutError(f'Colab remote script timed out after {timeout}s')
+        try:
+            for raw in proc.stdout:
+                line = raw.rstrip('\r\n')
+                lines.append(line)
+                if len(lines) > 200:
+                    lines = lines[-200:]
+                if on_line:
+                    try:
+                        on_line(line)
+                    except Exception:
+                        pass
+                if timed_out.is_set() or (timeout and (time.monotonic() - started) > timeout):
+                    timed_out.set()
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    break
+        finally:
+            if watchdog is not None:
+                watchdog.cancel()
+        if timed_out.is_set():
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+            raise TimeoutError(f'Colab remote script timed out after {timeout}s')
         rc = proc.wait(timeout=30)
         out = '\n'.join(lines)
         if rc != 0:
@@ -450,14 +489,216 @@ def status(quick=False):
         cli_installed=auth['installed'],
         authenticated=auth['authenticated'],
         usage=auth.get('usage', ''),
+        cu_balance=_parse_cu_balance(auth.get('usage', '')),
+        local_fallback_active=local_fallback_active(),
         allowed_gpus=list(ALLOWED_GPUS),
         max_workers=MAX_WORKERS,
     )
     return snap
 
 
+AUTOPILOT_META_KEY = 'colab_autopilot'
+
+
+def _save_autopilot(enabled, gpu=None, workers=None, max_hours=None, whisper_model=None, fallback_local=True):
+    try:
+        payload = {'enabled': bool(enabled), 'updated': time.time()}
+        if enabled:
+            payload.update(
+                gpu=str(gpu or DEFAULT_GPU).upper().strip(),
+                workers=int(workers or 3),
+                max_hours=float(max_hours or 168.0),
+                whisper_model=str(whisper_model or 'small.en'),
+                fallback_local=bool(fallback_local),
+            )
+        store.set_meta(AUTOPILOT_META_KEY, json.dumps(payload))
+    except Exception:
+        logging.debug('Could not persist colab_autopilot state', exc_info=True)
+
+
+def local_fallback_active():
+    try:
+        raw = store.meta(LOCAL_FALLBACK_META_KEY)
+        if not raw:
+            return False
+        return bool(json.loads(raw).get('enabled'))
+    except Exception:
+        return False
+
+
+def set_local_fallback_active(enabled, reason=''):
+    try:
+        store.set_meta(
+            LOCAL_FALLBACK_META_KEY,
+            json.dumps({'enabled': bool(enabled), 'reason': str(reason or ''), 'updated': time.time()}),
+        )
+    except Exception:
+        logging.debug('Could not persist local fallback state', exc_info=True)
+
+
+def _parse_cu_balance(usage_text):
+    import re as _re
+    m = _re.search(r'balance:\s*([0-9]+(?:\.[0-9]+)?)', usage_text or '', flags=_re.IGNORECASE)
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return None
+
+
+def _is_quota_exhausted_error(err_text):
+    low = (err_text or '').lower()
+    return any(tok in low for tok in (
+        'insufficient compute units',
+        'out of compute units',
+        'no compute units',
+        'usage limit',
+        'quota exceeded',
+    ))
+
+
+def fallback_queued_to_local(limit=15, wake_fn=None, reason='Colab quota exhausted'):
+    """Move queued Colab batch_jobs onto the local RTX GPU strictly using Qwen3-TTS 1.7B (never Kokoro)."""
+    from bookdozer import catalogue, profiles, qwen3_local, speech
+
+    if not qwen3_local.available():
+        msg = 'Local Qwen3-TTS 1.7B GPU environment is unavailable; refused Kokoro fallback.'
+        logging.warning('Colab -> local fallback aborted: %s', msg)
+        set_local_fallback_active(False, reason=msg)
+        return {'moved': 0, 'remaining_queued': _count_queued_jobs(), 'skipped': 0, 'errors': [msg], 'items': []}
+
+    with store.db() as con:
+        active_local = int(con.execute(
+            "SELECT count(*) FROM jobs WHERE kind<>'quality' AND status IN ('queued','running','delivering','awaiting_plex','review')"
+        ).fetchone()[0])
+        free_slots = max(0, min(int(limit or 15), 25 - active_local))
+        if free_slots <= 0:
+            return {'moved': 0, 'remaining_queued': _count_queued_jobs(), 'skipped': 0, 'errors': [], 'items': []}
+        rows = [
+            dict(r) for r in con.execute(
+                "SELECT id, book_id, title, author, voice_id FROM batch_jobs "
+                "WHERE status='queued' ORDER BY priority_score DESC, created ASC LIMIT ?",
+                (free_slots,),
+            ).fetchall()
+        ]
+
+    moved = []
+    skipped = 0
+    errors = []
+    for row in rows:
+        jid = row['id']
+        bid = int(row['book_id'])
+        try:
+            detail = catalogue.get(bid, detail=True)
+            if not detail or not detail.get('available'):
+                skipped += 1
+                continue
+            source = catalogue.source_file(bid)
+            with source.open('rb') as stream:
+                source_sha = hashlib.file_digest(stream, 'sha256').hexdigest()
+            chosen_voice = row.get('voice_id') if row.get('voice_id') in speech.QWEN3_VOICE_IDS else speech.WEB_DEFAULT_VOICE
+            opts = {
+                'voice': chosen_voice,
+                'style': 'natural',
+                'pace': 1.0,
+                'skip_notes': True,
+                'skip_frontmatter': True,
+                'clean_title': True,
+                'tts_engine': 'qwen3',
+                'speaker': speech.voice_info(chosen_voice)['name'],
+                '_engine': speech.default_engine(chosen_voice),
+                '_fallback_from_colab': jid,
+                'source_sha256': source_sha,
+            }
+            opts = profiles.resolve(opts, detail)
+            key = speech.cache_key(bid, opts, source_sha)
+            local_job = store.create_job('book', detail, opts, key)
+            _update_batch_job(jid, status='local_fallback', error=None)
+            moved.append({'batch_job_id': jid, 'local_job_id': local_job['id'], 'book_id': bid, 'title': detail['title'], 'voice': chosen_voice})
+        except ValueError as exc:
+            errors.append(f"{row['title']}: {exc}")
+            if 'queue is full' in str(exc).lower():
+                break
+        except Exception as exc:
+            errors.append(f"{row['title']}: {type(exc).__name__}: {exc}"[:200])
+
+    remaining = _count_queued_jobs()
+    if remaining == 0:
+        set_local_fallback_active(False, reason='All queued books moved to local RTX (Qwen3-TTS 1.7B).')
+    if moved and wake_fn:
+        wake_fn()
+    logging.info(
+        'Colab -> local Qwen3-TTS 1.7B handoff (%s): moved=%d remaining_queued=%d errors=%d',
+        reason, len(moved), remaining, len(errors),
+    )
+    return {'moved': len(moved), 'remaining_queued': remaining, 'skipped': skipped, 'errors': errors, 'items': moved}
+
+
+def _count_queued_jobs():
+    with store.db() as con:
+        return int(con.execute("SELECT count(*) FROM batch_jobs WHERE status='queued'").fetchone()[0])
+
+
+def maybe_resume_autopilot(delay_sec=12.0):
+    """Resume Colab autopilot on container boot if enabled and queued/orphaned books remain."""
+    try:
+        raw = store.meta(AUTOPILOT_META_KEY)
+        if not raw:
+            return False
+        cfg = json.loads(raw)
+        if not cfg.get('enabled'):
+            return False
+    except Exception:
+        return False
+
+    # Re-queue any batch jobs left stranded in 'running' by a container restart
+    try:
+        with store.db() as con:
+            requeued = con.execute(
+                "UPDATE batch_jobs SET status='queued', updated=? WHERE status='running'",
+                (time.time(),),
+            ).rowcount
+        if requeued:
+            logging.info('Colab autopilot boot recovery: re-queued %d interrupted book(s)', requeued)
+    except Exception:
+        logging.warning('Colab autopilot boot recovery failed to reset running jobs', exc_info=True)
+
+    if not _has_queued_job():
+        _save_autopilot(False)
+        return False
+
+    def _boot_launch():
+        if delay_sec > 0:
+            time.sleep(delay_sec)
+        try:
+            auth = check_auth(force=True)
+            if not auth.get('authenticated'):
+                logging.warning('Colab autopilot boot resume skipped: CLI not authenticated')
+                return
+            if not _has_queued_job():
+                _save_autopilot(False)
+                return
+            start_worker(
+                gpu=cfg.get('gpu', 'H100'),
+                workers=int(cfg.get('workers', 3)),
+                max_books=0,
+                max_hours=float(cfg.get('max_hours', 168.0)),
+                whisper_model=cfg.get('whisper_model', 'small.en'),
+                fallback_local=bool(cfg.get('fallback_local', True)),
+            )
+            logging.info('Colab autopilot resumed on boot (%s × %s)', cfg.get('gpu', 'H100'), cfg.get('workers', 3))
+        except Exception:
+            logging.warning('Colab autopilot boot resume failed', exc_info=True)
+
+    threading.Thread(target=_boot_launch, daemon=True, name='bookdozer-colab-boot-resume').start()
+    return True
+
+
 def stop_worker(force=False):
     _STOP_EVENT.set()
+    _save_autopilot(False)
+    set_local_fallback_active(False, reason='Stopped by user.')
     with _LOCK:
         _STATE['stop_requested'] = True
         active_sessions = list(_STATE['workers'].keys()) or [SESSION_NAME]
@@ -495,24 +736,114 @@ def _make_session_ops(session_name, base_ops=None):
     }
 
 
-def start_worker(gpu=DEFAULT_GPU, workers=1, max_books=0, max_hours=12.0, whisper_model='small.en', runner_ops=None):
-    """Launch 1..4 parallel background Colab Ultra GPU workers (single-flight coordinator)."""
+def _candidate_gpus_for_round(requested_gpu, rnd, allow_fallback=True):
+    """Prefer H100/A100 on Round 1; only include economy L4 fallback from Round 2 onward."""
+    g = str(requested_gpu or DEFAULT_GPU).upper().strip()
+    if not allow_fallback or g not in ('H100', 'A100'):
+        return [g]
+    fast_pair = ['H100', 'A100'] if g == 'H100' else ['A100', 'H100']
+    return fast_pair if rnd == 0 else fast_pair + ['L4']
+
+
+def _parse_setup_telemetry(out_text):
+    """Extract actual CUDA GPU name, VRAM GB, and batch_size from BOOKDOZER_SETUP_OK line."""
+    import re as _re
+    m = _re.search(r'BOOKDOZER_SETUP_OK\s+gpu=(.+?)\s+vram_gb=([0-9.]+)\s+batch_size=(\d+)', out_text or '')
+    if not m:
+        return {}
+    return {
+        'gpu_name': m.group(1).strip(),
+        'vram_gb': float(m.group(2)),
+        'batch_size': int(m.group(3)),
+    }
+
+
+def _is_hard_alloc_stop(err_text):
+    low = (err_text or '').lower()
+    return any(tok in low for tok in (
+        'too many active sessions',
+        'allocation refused',
+        '412',
+        'insufficient compute units',
+        'out of compute units',
+        'usage limit',
+    ))
+
+
+def _is_disconnect_error(err_text):
+    low = (err_text or '').lower()
+    return any(tok in low for tok in (
+        'connection was lost',
+        'not found',
+        'websocket',
+        'broken pipe',
+        'timed out',
+        'remote end closed',
+        '502 bad gateway',
+        '503 service unavailable',
+        '504 gateway',
+    ))
+
+
+def start_worker(gpu=DEFAULT_GPU, workers=1, max_books=0, max_hours=48.0, whisper_model='small.en', fallback_local=True, runner_ops=None):
+    """Launch 1..4 parallel background Colab Ultra GPU workers (single-flight coordinator), or route to local RTX Qwen3-TTS 1.7B."""
     gpu = str(gpu or DEFAULT_GPU).upper().strip()
     if gpu not in ALLOWED_GPUS:
         raise ValueError(f'Unsupported GPU {gpu!r}. Choose one of {", ".join(ALLOWED_GPUS)}.')
     n_workers = max(1, min(MAX_WORKERS, int(workers or 1)))
     max_books = max(0, min(250, int(max_books or 0)))
-    max_hours = max(0.5, min(22.0, float(max_hours or 12.0)))
+    max_hours = max(0.5, min(168.0, float(max_hours or 48.0)))
+    fallback_local = bool(fallback_local)
 
+    if not _has_queued_job():
+        raise ValueError('No queued Colab books found. Add books from your reading-list basket first.')
+
+    # Direct Local RTX selection from the get-go (Qwen3-TTS 1.7B only — never Kokoro)
+    if gpu == 'LOCAL':
+        from bookdozer import worker as local_worker
+        _save_autopilot(False)
+        lim = max_books if max_books else 15
+        res = fallback_queued_to_local(limit=lim, wake_fn=local_worker.WAKE.set, reason='Selected Local RTX (Qwen3-TTS 1.7B)')
+        if not max_books and res['remaining_queued'] > 0:
+            set_local_fallback_active(True, reason='Selected Local RTX (Qwen3-TTS 1.7B)')
+        msg = (
+            f"Queued {res['moved']} book(s) on local RTX (Qwen3-TTS 1.7B)"
+            + (f" ({res['remaining_queued']} more will auto-feed as slots free)." if res['remaining_queued'] else '.')
+            if res['moved'] else (res['errors'][0] if res['errors'] else 'Local RTX queue is currently full.')
+        )
+        with _LOCK:
+            _STATE.update(
+                running=False,
+                phase='idle',
+                gpu='LOCAL',
+                requested_gpu='LOCAL',
+                active_workers=0,
+                error=None if res['moved'] else msg,
+                last_message=msg,
+            )
+        return bool(res['moved']), status(quick=True)
+
+    auth = None
     if runner_ops is None:
         auth = check_auth(force=True)
         if not auth['installed']:
             raise RuntimeError('google-colab-cli is not installed.')
         if not auth['authenticated']:
             raise RuntimeError('Colab CLI is not signed in yet. Run one-time `colab usage` login first.')
-
-    if not _has_queued_job():
-        raise ValueError('No queued Colab books found. Add books from your reading-list basket first.')
+        cu_bal = _parse_cu_balance(auth.get('usage', ''))
+        if cu_bal is not None and cu_bal < CU_LOW_WATERMARK and fallback_local:
+            from bookdozer import worker as local_worker
+            _save_autopilot(False)
+            res = fallback_queued_to_local(limit=15, wake_fn=local_worker.WAKE.set, reason=f'Colab quota exhausted ({cu_bal:.2f} CU)')
+            if res['remaining_queued'] > 0:
+                set_local_fallback_active(True, reason=f'Colab quota exhausted ({cu_bal:.2f} CU)')
+            msg = (
+                f"Colab quota low ({cu_bal:.2f} CU) — handed off {res['moved']} book(s) to local RTX (Qwen3-TTS 1.7B)."
+                if res['moved'] else (res['errors'][0] if res['errors'] else f'Colab quota exhausted ({cu_bal:.2f} CU).')
+            )
+            with _LOCK:
+                _STATE.update(running=False, phase='idle', active_workers=0, error=None if res['moved'] else msg, last_message=msg)
+            return bool(res['moved']), status(quick=True)
 
     # Never spawn more GPUs than queued books (or max_books cap)
     with store.db() as con:
@@ -529,8 +860,10 @@ def start_worker(gpu=DEFAULT_GPU, workers=1, max_books=0, max_hours=12.0, whispe
             running=True,
             phase='provisioning',
             gpu=gpu,
+            requested_gpu=gpu,
             requested_workers=n_workers,
             active_workers=0,
+            actual_gpus_summary='',
             workers={},
             current_job_id=None,
             current_title='',
@@ -540,33 +873,57 @@ def start_worker(gpu=DEFAULT_GPU, workers=1, max_books=0, max_hours=12.0, whispe
             started_at=time.time(),
             finished_at=None,
             stop_requested=False,
+            quota_exhausted=False,
+            fallback_local=fallback_local,
             last_message=f'Provisioning {n_workers} Colab Ultra {gpu} GPU{"s" if n_workers > 1 else ""}…',
             error=None,
         )
+    set_local_fallback_active(False)
+    if runner_ops is None:
+        _save_autopilot(True, gpu=gpu, workers=n_workers, max_hours=max_hours, whisper_model=whisper_model, fallback_local=fallback_local)
 
     def _refresh_summary_locked():
         wmap = _STATE['workers']
-        active = [w for w in wmap.values() if w.get('phase') not in ('stopped', 'failed')]
-        _STATE['active_workers'] = len(active)
-        synth = [w for w in active if w.get('job_id')]
+        live = [w for w in wmap.values() if w.get('phase') not in ('stopped', 'failed')]
+        allocated = [w for w in live if w.get('phase') not in ('provisioning', 'waiting') or w.get('gpu_name')]
+        _STATE['active_workers'] = len(allocated)
+        # Summarize actual allocated GPUs (e.g. "2× NVIDIA L4 (22GB · bs=24)")
+        by_hw = {}
+        for w in allocated:
+            hw = w.get('gpu_name') or w.get('gpu') or ''
+            if not hw:
+                continue
+            detail = []
+            if w.get('vram_gb'):
+                detail.append(f"{int(round(w['vram_gb']))}GB")
+            if w.get('batch_size'):
+                detail.append(f"bs={w['batch_size']}")
+            label = f"{hw} ({' · '.join(detail)})" if detail else hw
+            by_hw[label] = by_hw.get(label, 0) + 1
+        _STATE['actual_gpus_summary'] = ' + '.join(f'{cnt}× {lbl}' for lbl, cnt in by_hw.items())
+        synth = [w for w in live if w.get('job_id')]
         if synth:
             _STATE['phase'] = 'synthesizing'
             _STATE['current_job_id'] = synth[0]['job_id']
             _STATE['current_title'] = synth[0]['title']
-            parts = [f"{w['gpu']}: {w['message']}" for w in synth]
+            parts = [f"{w.get('gpu_name') or w['gpu']}: {w['message']}" for w in synth]
             _STATE['last_message'] = ' | '.join(parts)
-        elif active:
-            _STATE['phase'] = active[0].get('phase', 'setup')
-            _STATE['last_message'] = active[0].get('message', '')
+        elif live:
+            _STATE['phase'] = live[0].get('phase', 'setup')
+            _STATE['last_message'] = live[0].get('message', '')
 
     def _set_worker(session_name, **kw):
         with _LOCK:
             cur = _STATE['workers'].setdefault(session_name, {
-                'session': session_name, 'gpu': gpu, 'phase': 'provisioning',
+                'session': session_name, 'gpu': gpu, 'requested_gpu': gpu,
+                'gpu_name': '', 'vram_gb': 0.0, 'batch_size': 0, 'realtime_factor': 0.0,
+                'phase': 'provisioning',
                 'job_id': None, 'title': '', 'chapters_done': 0, 'chapters_total': 0, 'message': '',
             })
             cur.update(**kw)
             _refresh_summary_locked()
+
+    book_attempts = {}
 
     def _run_one_worker(worker_idx):
         session_name = SESSION_NAME if n_workers == 1 else f'{SESSION_NAME}-{worker_idx}'
@@ -576,6 +933,22 @@ def start_worker(gpu=DEFAULT_GPU, workers=1, max_books=0, max_hours=12.0, whispe
         deadline = time.monotonic() + max_hours * 3600.0
         incoming_root = RUNTIME / 'data' / 'colab-staging' / 'incoming'
         incoming_root.mkdir(parents=True, exist_ok=True)
+        final_reason = ''
+        consec_vm_failures = 0
+        alloc_cooldown = ALLOC_COOLDOWN_SEC if runner_ops is None else 0.0
+        reprov_cooldown = REPROVISION_COOLDOWN_SEC if runner_ops is None else 0.0
+        setup_retry_wait = 10.0 if runner_ops is None else 0.0
+        round_wait = 60.0 if runner_ops is None else 0.0
+
+        def _stop_current_session():
+            nonlocal session_created
+            if not session_created:
+                return
+            session_created = False
+            try:
+                ops['stop_session']()
+            except Exception:
+                logging.warning('Failed to stop Colab session %s', session_name, exc_info=True)
 
         # Lightly stagger parallel launches so Colab's allocator isn't hit simultaneously
         if worker_idx > 1 and runner_ops is None:
@@ -589,180 +962,297 @@ def start_worker(gpu=DEFAULT_GPU, workers=1, max_books=0, max_hours=12.0, whispe
             except Exception:
                 pass
 
-            try_gpus = [gpu] + (['L4'] if gpu in ('A100', 'H100') and runner_ops is None else [])
-            max_rounds = 4 if runner_ops is None else 1
-            last_alloc_err = ''
-            for rnd in range(max_rounds):
-                if _STOP_EVENT.is_set():
-                    break
-                for candidate_gpu in try_gpus:
-                    if _STOP_EVENT.is_set():
-                        break
-                    rnd_note = f' (attempt {rnd + 1}/{max_rounds})' if rnd > 0 else ''
-                    _set_worker(session_name, gpu=candidate_gpu, phase='provisioning',
-                                message=f'Provisioning {candidate_gpu}{rnd_note}…')
-                    try:
-                        res = ops['new_session'](candidate_gpu)
-                        if getattr(res, 'returncode', 0) == 0:
-                            active_gpu = candidate_gpu
-                            session_created = True
-                            break
-                        last_alloc_err = _clean_cli_error(getattr(res, 'stderr', '') or getattr(res, 'stdout', ''))
-                        if 'too many active sessions' in last_alloc_err.lower() or 'allocation refused' in last_alloc_err.lower():
-                            # Account concurrency ceiling reached for this extra worker — don't stall!
-                            break
-                    except subprocess.TimeoutExpired:
-                        last_alloc_err = f'{candidate_gpu} timed out (Colab pool busy)'
-                        logging.warning('Colab %s (%s) allocation timed out', session_name, candidate_gpu)
-                if session_created:
-                    break
-                if 'too many active sessions' in last_alloc_err.lower() or 'allocation refused' in last_alloc_err.lower():
-                    break
-                if rnd + 1 < max_rounds and not _STOP_EVENT.is_set():
-                    _set_worker(session_name, phase='waiting', message=f'Colab busy ({last_alloc_err[:70]}) — retrying in 60s…')
-                    _STOP_EVENT.wait(60.0)
-
-            if not session_created:
-                _set_worker(session_name, phase='failed', message=f'Could not allocate {gpu}: {last_alloc_err}')
-                return
-
-            _set_worker(session_name, gpu=active_gpu, phase='setup', message='Uploading Bookdozer worker & voices…')
-            with tempfile.NamedTemporaryFile(suffix='.tar.gz', delete=False) as tf:
-                boot_tar = Path(tf.name)
-            try:
-                _build_bootstrap_archive(boot_tar)
-                up = ops['upload'](boot_tar, 'content/bookdozer-bootstrap.tar.gz')
-                if getattr(up, 'returncode', 0) != 0:
-                    raise RuntimeError(f"Bootstrap upload failed: {_clean_cli_error(getattr(up, 'stderr', '') or getattr(up, 'stdout', ''))}")
-            finally:
-                boot_tar.unlink(missing_ok=True)
-
-            _set_worker(session_name, phase='setup', message='Installing Qwen3-TTS 1.7B + Whisper QA…')
-            ops['exec_script'](_REMOTE_SETUP_SCRIPT, timeout=900)
-
-            consec_failures = 0
+            max_rounds = 3 if runner_ops is None else 1
             while not _STOP_EVENT.is_set():
                 if time.monotonic() >= deadline:
-                    _set_worker(session_name, phase='stopping', message='Reached session time cap.')
+                    final_reason = 'Reached session time cap.'
                     break
                 with _LOCK:
                     if max_books and _STATE['completed'] >= max_books:
+                        final_reason = f'Completed {max_books} book{"s" if max_books != 1 else ""}.'
                         break
-                job = _claim_next_queued_job()
-                if not job:
+                if not _has_queued_job():
+                    final_reason = 'Queue empty.'
                     break
 
-                jid = job['id']
-                title = job['title']
-                ctot = int(job.get('chapters_total') or 0)
-                _set_worker(session_name, phase='synthesizing', job_id=jid, title=title,
-                            chapters_done=0, chapters_total=ctot,
-                            message=f'"{title}" — starting (0/{ctot})…')
-
-                try:
-                    pkt = _ensure_local_packet(job)
-                    up_pkt = ops['upload'](pkt, 'content/bookdozer-current-packet.json.gz')
-                    if getattr(up_pkt, 'returncode', 0) != 0:
-                        raise RuntimeError(f"Packet upload failed: {_clean_cli_error(getattr(up_pkt, 'stderr', '') or getattr(up_pkt, 'stdout', ''))}")
-
-                    def _on_progress_line(line):
-                        idx = line.find('BOOKDOZER_PROGRESS ')
-                        if idx < 0:
-                            return
-                        try:
-                            info = json.loads(line[idx + len('BOOKDOZER_PROGRESS '):].strip())
-                        except ValueError:
-                            return
-                        cdone = int(info.get('chapters_done') or 0)
-                        total_c = int(info.get('chapters_total') or ctot)
-                        asec = float(info.get('audio_seconds') or 0.0)
-                        rtf = float(info.get('realtime_factor') or 0.0)
-                        ctitle = str(info.get('chapter_title') or '')
-                        _update_batch_job(jid, chapters_done=cdone, audio_seconds=asec)
-                        speed_txt = f' · {rtf:.1f}× RT' if rtf > 0 else ''
-                        ch_txt = f' ({ctitle[:28]})' if ctitle else ''
+                # ---- Stage A: Provision GPU (auto-retry on 503/pool-busy; hard stop on 412/quota) ----
+                session_created = False
+                last_alloc_err = ''
+                hard_stop = False
+                for rnd in range(max_rounds):
+                    if _STOP_EVENT.is_set():
+                        break
+                    try_gpus = _candidate_gpus_for_round(gpu, rnd, allow_fallback=(runner_ops is None))
+                    for candidate_gpu in try_gpus:
+                        if _STOP_EVENT.is_set():
+                            break
+                        rnd_note = f' (round {rnd + 1}/{max_rounds})' if rnd > 0 else ''
                         _set_worker(
                             session_name,
-                            chapters_done=cdone,
-                            chapters_total=total_c,
-                            message=f'"{title}" — Ch {cdone}/{total_c}{ch_txt}{speed_txt}',
+                            gpu=candidate_gpu, gpu_name='', vram_gb=0.0, batch_size=0, realtime_factor=0.0,
+                            phase='provisioning',
+                            message=f'Provisioning {candidate_gpu}{rnd_note}…',
                         )
+                        try:
+                            res = ops['new_session'](candidate_gpu)
+                            if getattr(res, 'returncode', 0) == 0:
+                                active_gpu = candidate_gpu
+                                session_created = True
+                                break
+                            last_alloc_err = _clean_cli_error(getattr(res, 'stderr', '') or getattr(res, 'stdout', ''))
+                            if _is_hard_alloc_stop(last_alloc_err):
+                                hard_stop = True
+                                break
+                        except subprocess.TimeoutExpired:
+                            last_alloc_err = f'{candidate_gpu} timed out (Colab pool busy)'
+                            logging.warning('Colab %s (%s) allocation timed out', session_name, candidate_gpu)
+                    if session_created or hard_stop:
+                        break
+                    if rnd + 1 < max_rounds and not _STOP_EVENT.is_set():
+                        _set_worker(session_name, phase='waiting', message=f'Colab busy ({last_alloc_err[:60]}) — retrying in 60s…')
+                        _STOP_EVENT.wait(round_wait)
 
-                    try:
-                        ops['exec_script'](_remote_run_one_script(jid, whisper_model=whisper_model), timeout=72000, on_line=_on_progress_line)
-                    except TypeError:
-                        ops['exec_script'](_remote_run_one_script(jid, whisper_model=whisper_model), timeout=72000)
+                if _STOP_EVENT.is_set():
+                    final_reason = 'Stopped by user.'
+                    break
 
-                    _set_worker(session_name, phase='ingesting', message=f'Downloading & delivering "{title}" to Plex + ABS…')
-                    manifest_local = incoming_root / f'{jid}.manifest.json'
-                    dl_m = ops['download'](f'content/bookdozer/out/{jid}.manifest.json', manifest_local)
-                    if getattr(dl_m, 'returncode', 0) != 0:
-                        raise RuntimeError(f"Manifest download failed: {_clean_cli_error(getattr(dl_m, 'stderr', '') or getattr(dl_m, 'stdout', ''))}")
-                    manifest = json.loads(manifest_local.read_text(encoding='utf-8'))
-                    manifest_local.unlink(missing_ok=True)
-
-                    local_tar = incoming_root / f'{jid}.tar'
-                    h = hashlib.sha256()
-                    with local_tar.open('wb') as out_f:
-                        for part_name in manifest['parts']:
-                            part_local = incoming_root / part_name
-                            dl_p = ops['download'](f'content/bookdozer/out/{part_name}', part_local)
-                            if getattr(dl_p, 'returncode', 0) != 0:
-                                raise RuntimeError(f"Part {part_name} download failed: {_clean_cli_error(getattr(dl_p, 'stderr', '') or getattr(dl_p, 'stdout', ''))}")
-                            data = part_local.read_bytes()
-                            h.update(data)
-                            out_f.write(data)
-                            part_local.unlink(missing_ok=True)
-                    if manifest.get('tar_sha256') and h.hexdigest() != manifest['tar_sha256']:
-                        raise RuntimeError('Downloaded bundle archive SHA-256 mismatch.')
-
-                    bundle_dir = incoming_root / jid
-                    if bundle_dir.exists():
-                        shutil.rmtree(bundle_dir, ignore_errors=True)
-                    _safe_extract_tar(local_tar, bundle_dir)
-                    local_tar.unlink(missing_ok=True)
-
-                    with _INGEST_LOCK:
-                        ops['ingest'](bundle_dir)
-                    with _LOCK:
-                        _STATE['completed'] += 1
-                    consec_failures = 0
-                    _set_worker(session_name, job_id=None, title='', message=f'Delivered "{title}" to Plex + ABS.')
-                    try:
-                        ops['exec_script'](_remote_cleanup_script(jid), timeout=60)
-                    except Exception:
-                        pass
-                except Exception as exc:
-                    msg = _clean_cli_error(exc)
-                    logging.warning('Colab worker %s book %s (%s) failed: %s', session_name, jid, title, msg)
-                    is_disconnect = any(
-                        tok in msg.lower()
-                        for tok in ('connection was lost', 'not found', 'websocket', 'broken pipe')
+                if not session_created:
+                    if hard_stop:
+                        if _is_quota_exhausted_error(last_alloc_err):
+                            with _LOCK:
+                                _STATE['quota_exhausted'] = True
+                            final_reason = f'Colab quota exhausted ({last_alloc_err[:75]})'
+                        else:
+                            final_reason = f'Colab concurrency cap ({last_alloc_err[:75]})'
+                        _set_worker(session_name, phase='failed', message=final_reason)
+                        return
+                    consec_vm_failures += 1
+                    if runner_ops is not None and consec_vm_failures >= MAX_CONSEC_VM_FAILURES:
+                        final_reason = f'Could not allocate {gpu}: {last_alloc_err[:90]}'
+                        _set_worker(session_name, phase='failed', message=final_reason)
+                        return
+                    wait_sec = min(alloc_cooldown, max(0.0, deadline - time.monotonic()))
+                    if wait_sec <= 0 and runner_ops is None:
+                        final_reason = 'Reached session time cap while waiting for GPU.'
+                        break
+                    mins = max(1, int(round(wait_sec / 60.0)))
+                    _set_worker(
+                        session_name,
+                        phase='waiting',
+                        message=f'Colab pool busy ({last_alloc_err[:50]}) — auto-retrying in {mins}m…',
                     )
-                    if is_disconnect:
-                        _update_batch_job(jid, status='queued', error=None)
-                        _set_worker(session_name, phase='failed', job_id=None, title='', message=f'Disconnected on "{title}" (re-queued).')
+                    _STOP_EVENT.wait(wait_sec)
+                    continue
+
+                # ---- Stage B: Upload bootstrap + install Qwen3-TTS 1.7B + Whisper QA ----
+                try:
+                    _set_worker(session_name, gpu=active_gpu, phase='setup', message=f'Uploading Bookdozer worker & voices to {active_gpu}…')
+                    with tempfile.NamedTemporaryFile(suffix='.tar.gz', delete=False) as tf:
+                        boot_tar = Path(tf.name)
+                    try:
+                        _build_bootstrap_archive(boot_tar)
+                        up = ops['upload'](boot_tar, 'content/bookdozer-bootstrap.tar.gz')
+                        if getattr(up, 'returncode', 0) != 0:
+                            raise RuntimeError(f"Bootstrap upload failed: {_clean_cli_error(getattr(up, 'stderr', '') or getattr(up, 'stdout', ''))}")
+                    finally:
+                        boot_tar.unlink(missing_ok=True)
+
+                    _set_worker(session_name, phase='setup', message=f'Installing Qwen3-TTS 1.7B + Whisper QA on {active_gpu}…')
+                    setup_out = ops['exec_script'](_REMOTE_SETUP_SCRIPT, timeout=SETUP_TIMEOUT_SEC)
+                    hw_info = _parse_setup_telemetry(setup_out)
+                    if hw_info:
+                        _set_worker(session_name, **hw_info)
+                except Exception as setup_exc:
+                    setup_msg = _clean_cli_error(setup_exc)
+                    logging.warning(
+                        'Colab %s (%s) setup failed (%s) — recycling session',
+                        session_name, active_gpu, setup_msg,
+                    )
+                    _stop_current_session()
+                    consec_vm_failures += 1
+                    if consec_vm_failures >= MAX_CONSEC_VM_FAILURES or _STOP_EVENT.is_set():
+                        final_reason = f'Setup failed {consec_vm_failures}×: {setup_msg[:100]}'
+                        _set_worker(session_name, phase='failed', message=final_reason)
                         return
-                    _update_batch_job(jid, status='failed', error=msg[:400])
+                    _set_worker(
+                        session_name,
+                        gpu_name='', vram_gb=0.0, batch_size=0, realtime_factor=0.0,
+                        phase='waiting',
+                        message=f'Setup failed ({setup_msg[:55]}) — recycling VM…',
+                    )
+                    _STOP_EVENT.wait(setup_retry_wait)
+                    continue
+
+                # ---- Stage C: Synthesize queued books on this VM ----
+                consec_book_failures = 0
+                need_reprovision = False
+                while not _STOP_EVENT.is_set():
+                    if time.monotonic() >= deadline:
+                        final_reason = 'Reached session time cap.'
+                        _set_worker(session_name, phase='stopping', message=final_reason)
+                        break
                     with _LOCK:
-                        _STATE['failed'] += 1
-                    consec_failures += 1
-                    _set_worker(session_name, job_id=None, title='', message=f'Failed "{title}": {msg[:120]}')
-                    if consec_failures >= 3:
-                        _set_worker(session_name, phase='failed', message=f'Stopped after 3 consecutive failures: {msg[:120]}')
+                        if max_books and _STATE['completed'] >= max_books:
+                            final_reason = f'Completed {max_books} book{"s" if max_books != 1 else ""}.'
+                            break
+                    job = _claim_next_queued_job()
+                    if not job:
+                        final_reason = 'Queue empty.'
+                        break
+
+                    jid = job['id']
+                    title = job['title']
+                    ctot = int(job.get('chapters_total') or 0)
+                    _set_worker(session_name, phase='synthesizing', job_id=jid, title=title,
+                                chapters_done=0, chapters_total=ctot, realtime_factor=0.0,
+                                message=f'"{title}" — starting (0/{ctot})…')
+
+                    try:
+                        pkt = _ensure_local_packet(job)
+                        up_pkt = ops['upload'](pkt, 'content/bookdozer-current-packet.json.gz')
+                        if getattr(up_pkt, 'returncode', 0) != 0:
+                            raise RuntimeError(f"Packet upload failed: {_clean_cli_error(getattr(up_pkt, 'stderr', '') or getattr(up_pkt, 'stdout', ''))}")
+
+                        def _on_progress_line(line):
+                            idx = line.find('BOOKDOZER_PROGRESS ')
+                            if idx < 0:
+                                return
+                            try:
+                                info = json.loads(line[idx + len('BOOKDOZER_PROGRESS '):].strip())
+                            except ValueError:
+                                return
+                            cdone = int(info.get('chapters_done') or 0)
+                            total_c = int(info.get('chapters_total') or ctot)
+                            asec = float(info.get('audio_seconds') or 0.0)
+                            rtf = float(info.get('realtime_factor') or 0.0)
+                            ctitle = str(info.get('chapter_title') or '')
+                            _update_batch_job(jid, chapters_done=cdone, audio_seconds=asec)
+                            speed_txt = f' · {rtf:.1f}× RT' if rtf > 0 else ''
+                            ch_txt = f' ({ctitle[:28]})' if ctitle else ''
+                            _set_worker(
+                                session_name,
+                                chapters_done=cdone,
+                                chapters_total=total_c,
+                                realtime_factor=round(rtf, 2) if rtf > 0 else 0.0,
+                                message=f'"{title}" — Ch {cdone}/{total_c}{ch_txt}{speed_txt}',
+                            )
+
+                        try:
+                            ops['exec_script'](_remote_run_one_script(jid, whisper_model=whisper_model), timeout=72000, on_line=_on_progress_line)
+                        except TypeError:
+                            ops['exec_script'](_remote_run_one_script(jid, whisper_model=whisper_model), timeout=72000)
+
+                        _set_worker(session_name, phase='ingesting', message=f'Downloading & delivering "{title}" to Plex + ABS…')
+                        manifest_local = incoming_root / f'{jid}.manifest.json'
+                        dl_m = ops['download'](f'content/bookdozer/out/{jid}.manifest.json', manifest_local)
+                        if getattr(dl_m, 'returncode', 0) != 0:
+                            raise RuntimeError(f"Manifest download failed: {_clean_cli_error(getattr(dl_m, 'stderr', '') or getattr(dl_m, 'stdout', ''))}")
+                        manifest = json.loads(manifest_local.read_text(encoding='utf-8'))
+                        manifest_local.unlink(missing_ok=True)
+
+                        local_tar = incoming_root / f'{jid}.tar'
+                        h = hashlib.sha256()
+                        with local_tar.open('wb') as out_f:
+                            for part_name in manifest['parts']:
+                                part_local = incoming_root / part_name
+                                dl_p = ops['download'](f'content/bookdozer/out/{part_name}', part_local)
+                                if getattr(dl_p, 'returncode', 0) != 0:
+                                    raise RuntimeError(f"Part {part_name} download failed: {_clean_cli_error(getattr(dl_p, 'stderr', '') or getattr(dl_p, 'stdout', ''))}")
+                                data = part_local.read_bytes()
+                                h.update(data)
+                                out_f.write(data)
+                                part_local.unlink(missing_ok=True)
+                        if manifest.get('tar_sha256') and h.hexdigest() != manifest['tar_sha256']:
+                            raise RuntimeError('Downloaded bundle archive SHA-256 mismatch.')
+
+                        bundle_dir = incoming_root / jid
+                        if bundle_dir.exists():
+                            shutil.rmtree(bundle_dir, ignore_errors=True)
+                        _safe_extract_tar(local_tar, bundle_dir)
+                        local_tar.unlink(missing_ok=True)
+
+                        with _INGEST_LOCK:
+                            ops['ingest'](bundle_dir)
+                        with _LOCK:
+                            _STATE['completed'] += 1
+                        consec_book_failures = 0
+                        consec_vm_failures = 0
+                        _set_worker(session_name, job_id=None, title='', message=f'Delivered "{title}" to Plex + ABS.')
+                        try:
+                            ops['exec_script'](_remote_cleanup_script(jid), timeout=60)
+                        except Exception:
+                            pass
+                    except Exception as exc:
+                        msg = _clean_cli_error(exc)
+                        logging.warning('Colab worker %s book %s (%s) failed: %s', session_name, jid, title, msg)
+                        if _is_disconnect_error(msg):
+                            _update_batch_job(jid, status='queued', error=None)
+                            consec_vm_failures += 1
+                            need_reprovision = True
+                            _set_worker(
+                                session_name,
+                                gpu_name='', vram_gb=0.0, batch_size=0, realtime_factor=0.0,
+                                phase='waiting', job_id=None, title='',
+                                message=f'VM disconnected on "{title}" (re-queued) — reprovisioning…',
+                            )
+                            break
+                        with _LOCK:
+                            attempts = book_attempts.get(jid, 0) + 1
+                            book_attempts[jid] = attempts
+                        if attempts < MAX_BOOK_ATTEMPTS:
+                            _update_batch_job(jid, status='queued', error=None)
+                            consec_book_failures += 1
+                            _set_worker(
+                                session_name, job_id=None, title='',
+                                message=f'Retrying "{title}" later (attempt {attempts}/{MAX_BOOK_ATTEMPTS}): {msg[:80]}',
+                            )
+                            if runner_ops is None:
+                                _STOP_EVENT.wait(10.0)
+                        else:
+                            _update_batch_job(jid, status='failed', error=msg[:400])
+                            with _LOCK:
+                                _STATE['failed'] += 1
+                            consec_book_failures += 1
+                            _set_worker(session_name, job_id=None, title='', message=f'Failed "{title}": {msg[:120]}')
+                        if consec_book_failures >= 3:
+                            consec_vm_failures += 1
+                            need_reprovision = True
+                            _set_worker(
+                                session_name,
+                                gpu_name='', vram_gb=0.0, batch_size=0, realtime_factor=0.0,
+                                phase='waiting', job_id=None, title='',
+                                message='3 consecutive book errors — recycling Colab VM…',
+                            )
+                            break
+
+                if need_reprovision and not _STOP_EVENT.is_set():
+                    _stop_current_session()
+                    if consec_vm_failures >= MAX_CONSEC_VM_FAILURES:
+                        final_reason = f'Stopped after {consec_vm_failures} VM disconnects/recycles.'
+                        _set_worker(session_name, phase='failed', message=final_reason)
                         return
+                    wait_sec = min(reprov_cooldown, max(0.0, deadline - time.monotonic()))
+                    if wait_sec > 0:
+                        mins = max(1, int(round(wait_sec / 60.0)))
+                        _set_worker(session_name, phase='waiting', message=f'Reprovisioning fresh GPU in {mins}m…')
+                        _STOP_EVENT.wait(wait_sec)
+                    continue
+                break
         except Exception as exc:
             msg = _clean_cli_error(exc)
             logging.exception('Colab worker %s stopped with error', session_name)
-            _set_worker(session_name, phase='failed', job_id=None, title='', message=msg[:160])
+            final_reason = msg[:160]
+            _set_worker(session_name, phase='failed', job_id=None, title='', message=final_reason)
         finally:
             if session_created:
                 _set_worker(session_name, phase='stopping', message='Shutting down Colab GPU…')
-                try:
-                    ops['stop_session']()
-                except Exception:
-                    logging.warning('Failed to stop Colab session %s', session_name, exc_info=True)
-            _set_worker(session_name, phase='stopped', job_id=None, title='', message='Stopped')
+                _stop_current_session()
+            if not final_reason and _STOP_EVENT.is_set():
+                final_reason = 'Stopped by user.'
+            with _LOCK:
+                cur_phase = _STATE['workers'].get(session_name, {}).get('phase')
+            end_phase = 'failed' if cur_phase == 'failed' else 'stopped'
+            _set_worker(session_name, phase=end_phase, job_id=None, title='', message=final_reason or 'Stopped')
 
     def _coordinator():
         threads = [
@@ -773,13 +1263,34 @@ def start_worker(gpu=DEFAULT_GPU, workers=1, max_books=0, max_hours=12.0, whispe
             t.start()
         for t in threads:
             t.join()
+        auth_after = check_auth(force=True) if runner_ops is None else {}
+        cu_after = _parse_cu_balance(auth_after.get('usage', ''))
         with _LOCK:
             done_n = _STATE['completed']
             fail_n = _STATE['failed']
-            worker_msgs = [w.get('message', '') for w in _STATE['workers'].values() if w.get('message') and w.get('message') != 'Stopped']
+            quota_hit = bool(_STATE.get('quota_exhausted')) or (cu_after is not None and cu_after < CU_LOW_WATERMARK)
+            fail_msgs = [w.get('message', '') for w in _STATE['workers'].values() if w.get('phase') == 'failed' and w.get('message')]
             err = None
-            if done_n == 0 and fail_n == 0 and worker_msgs:
-                err = worker_msgs[0]
+            if done_n == 0 and fail_n == 0 and fail_msgs:
+                err = fail_msgs[0]
+
+        handoff_msg = ''
+        if fallback_local and not _STOP_EVENT.is_set() and quota_hit and _has_queued_job():
+            from bookdozer import worker as local_worker
+            _save_autopilot(False)
+            fb = fallback_queued_to_local(limit=15, wake_fn=local_worker.WAKE.set, reason='Colab quota exhausted')
+            if fb['remaining_queued'] > 0 and fb['moved'] > 0:
+                set_local_fallback_active(True, reason='Colab quota exhausted')
+            if fb['moved'] > 0:
+                handoff_msg = (
+                    f"Colab quota exhausted — handed off {fb['moved']} queued book(s) to local RTX (Qwen3-TTS 1.7B)"
+                    + (f" ({fb['remaining_queued']} more queued for local auto-feed)." if fb['remaining_queued'] else '.')
+                )
+                err = None
+            elif fb['errors']:
+                handoff_msg = f"Colab quota exhausted; local Qwen3 fallback unavailable: {fb['errors'][0]}"
+
+        with _LOCK:
             _STATE.update(
                 running=False,
                 phase='idle',
@@ -788,9 +1299,10 @@ def start_worker(gpu=DEFAULT_GPU, workers=1, max_books=0, max_hours=12.0, whispe
                 current_title='',
                 finished_at=time.time(),
                 error=err,
-                last_message=err or f'Finished: {done_n} delivered{f", {fail_n} failed" if fail_n else ""}. All Colab GPUs released.',
+                last_message=handoff_msg or err or f'Finished: {done_n} delivered{f", {fail_n} failed" if fail_n else ""}. All Colab GPUs released.',
             )
-        check_auth(force=True)
+        if runner_ops is None and not _has_queued_job():
+            _save_autopilot(False)
 
     threading.Thread(target=_coordinator, daemon=True, name='bookdozer-colab-coordinator').start()
     return True, status(quick=True)

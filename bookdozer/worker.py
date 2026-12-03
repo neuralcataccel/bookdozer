@@ -595,6 +595,11 @@ def loop():
                 run_job(job)
                 ACTIVE = None
                 continue
+            from bookdozer import colab_runner
+            if colab_runner.local_fallback_active():
+                fb = colab_runner.fallback_queued_to_local(limit=5, reason='Local RTX auto-feed')
+                if fb.get('moved', 0) > 0:
+                    continue
             if time.time() - last_sync > 3600:
                 catalogue.sync()
                 last_sync = time.time()

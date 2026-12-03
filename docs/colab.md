@@ -35,12 +35,12 @@ Packet preparation takes about a second per book. It needs no GPU and no compute
 
 ## Run
 
-- **Headless:** in **Conversions → Colab Queue**, choose 1–4 workers and **Launch Colab GPUs**. Bookdozer then:
-  1. requests A100 GPUs and falls back to L4 when they aren't available;
-  2. installs the worker;
-  3. streams live chapter progress;
-  4. ingests each finished book;
-  5. stops every runtime when the queue drains.
+- **Headless autopilot:** in **Conversions → Colab Queue**, choose an engine (`H100`, `A100`, `L4`, `T4`, or `Local RTX (Qwen3-TTS 1.7B)`), 1–4 parallel workers, and **Launch Colab GPUs**. Bookdozer then:
+  1. requests H100/A100 GPUs and falls back to L4 when unavailable, auto-retrying busy (`503`) pools every 10 minutes;
+  2. installs the worker with automatic GPU-aware batching (`bs=48` H100, `bs=36` A100, `bs=24` L4) and `torch.compile`, recycling hung runtimes automatically;
+  3. streams live GPU/VRAM/batch-size/realtime-factor telemetry and per-chapter progress;
+  4. auto-reprovisions on mid-run disconnects or 24h VM recycles and resumes across host restarts;
+  5. ingests each finished book and stops every runtime when the queue drains (or hands remaining queued books to your local Qwen3-TTS GPU automatically if Colab compute units run out).
 - **Notebook:** open `MyDrive/BookdozerBatch/Bookdozer_Colab_Worker.ipynb` in Colab, pick a GPU and run all cells. Then run `python -m bookdozer.colab_ingest --pull-remote gdrive:BookdozerBatch/done` locally.
 
 Every chapter is flushed to Drive as soon as it's done. If a runtime disconnects or reaches its time limit, the next run resumes at the next chapter.

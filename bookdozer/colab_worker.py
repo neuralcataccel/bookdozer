@@ -347,6 +347,23 @@ class Qwen3CudaEngine:
                 raise
         self.lock = threading.Lock()
         self.sr = RATE
+        self.compiled_subtalker = False
+        if device.startswith('cuda') and os.environ.get('BOOKDOZER_QWEN3_COMPILE', '1') != '0':
+            try:
+                cp = getattr(getattr(getattr(self.model, 'model', None), 'talker', None), 'code_predictor', None)
+                cp_inner = getattr(cp, 'model', None)
+                if cp_inner is not None and hasattr(torch, 'compile'):
+                    cp.model = torch.compile(cp_inner, mode='default', dynamic=True)
+                    self.compiled_subtalker = True
+                    print('Enabled torch.compile(dynamic=True) on Qwen3 code_predictor', flush=True)
+            except Exception as exc:
+                print(f'Skipping torch.compile on Qwen3 code_predictor: {exc}', flush=True)
+
+    @staticmethod
+    def _batch_max_new_tokens(texts):
+        max_words = max((len((t or '').split()) for t in texts), default=20)
+        # ~2.5 words/sec -> ~5 codec frames/word at 12.5 Hz; allow 3x headroom + margin, capped at 1536 (~123s)
+        return min(1536, max(192, int(max_words * 15 + 128)))
 
     def descriptor(self, expected_hashes=None, speaker='Ryan'):
         return {
@@ -362,6 +379,7 @@ class Qwen3CudaEngine:
     def _generate_batch(self, texts, speaker, language, instruct, voice_ref_id='', ref_wav_sha256='', ref_text=''):
         import torch
         n = len(texts)
+        max_toks = self._batch_max_new_tokens(texts)
         with self.lock, torch.inference_mode():
             if n == 1:
                 wavs, sr = self.model.generate_custom_voice(
@@ -369,6 +387,7 @@ class Qwen3CudaEngine:
                     language=language,
                     speaker=speaker,
                     instruct=instruct,
+                    max_new_tokens=max_toks,
                 )
             else:
                 wavs, sr = self.model.generate_custom_voice(
@@ -376,6 +395,7 @@ class Qwen3CudaEngine:
                     language=[language] * n,
                     speaker=[speaker] * n,
                     instruct=[instruct] * n,
+                    max_new_tokens=max_toks,
                 )
         self.sr = int(sr)
         return [np.asarray(w, dtype=np.float32).squeeze() for w in wavs], int(sr)
@@ -490,6 +510,7 @@ class Qwen3BaseEngine(Qwen3CudaEngine):
     def _generate_batch(self, texts, speaker, language, instruct, voice_ref_id='', ref_wav_sha256='', ref_text=''):
         import torch
         n = len(texts)
+        max_toks = self._batch_max_new_tokens(texts)
         prompt_items = self._voice_prompt(voice_ref_id, expected_sha=ref_wav_sha256, ref_text_override=ref_text)
         with self.lock, torch.inference_mode():
             if n == 1:
@@ -497,12 +518,14 @@ class Qwen3BaseEngine(Qwen3CudaEngine):
                     text=texts[0],
                     language=language,
                     voice_clone_prompt=prompt_items,
+                    max_new_tokens=max_toks,
                 )
             else:
                 wavs, sr = self.model.generate_voice_clone(
                     text=texts,
                     language=[language] * n,
                     voice_clone_prompt=prompt_items,
+                    max_new_tokens=max_toks,
                 )
         self.sr = int(sr)
         return [np.asarray(w, dtype=np.float32).squeeze() for w in wavs], int(sr)
@@ -1075,7 +1098,7 @@ if __name__ == '__main__':
     parser.add_argument('--batch-size', type=int, default=4, help='Qwen3 GPU batch size (4 for T4/L4, 8 for A100 40GB, 12 for A100 80GB/H100)')
     parser.add_argument('--whisper-model', default='', help='e.g. small.en (empty to skip ASR QA)')
     parser.add_argument('--max-books', type=int, default=0, help='Stop after N books (0 = drain queue)')
-    parser.add_argument('--max-hours', type=float, default=22.5, help='Graceful stop before Colab 24h limit')
+    parser.add_argument('--max-hours', type=float, default=48.0, help='Graceful stop deadline in hours (default: 48.0)')
     args = parser.parse_args()
 
     packets = sorted(args.queue_dir.glob('*/packet.json.gz'))

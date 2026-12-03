@@ -98,7 +98,7 @@ bookdozer download-models && bookdozer serve
 | **Reliability** | Durable SQLite queue, resumable chunk/chapter cache, cancel/retry, recovery after restart, atomic staging → publish, and checksum-verified cleanup of intermediates. |
 | **Quality** | Sampled local Whisper checks with listening flags. Single-chapter repair creates a new edition that you approve after listening. |
 | **Delivery** | Plain folder, Audiobookshelf (with an optional scan request) or Plex (scan + per-track import verification + album metadata). |
-| **Batch GPU** | Headless Google Colab runner: 1–4 parallel GPU sessions, A100 → L4 fallback, chapter checkpoints that survive disconnects, live progress in the UI, verified ingest and automatic shutdown. See [docs/colab.md](docs/colab.md). |
+| **Batch GPU** | Headless Google Colab autopilot: 1–4 parallel GPU sessions, H100/A100 → L4 fallback, live GPU/VRAM/batch/RT telemetry, auto-retry on busy pools and disconnects, boot-resume across restarts, automatic fallback to local Qwen3-TTS GPU when compute units run out, and automatic GPU shutdown. See [docs/colab.md](docs/colab.md). |
 | **Access** | Single household login (PBKDF2, rate-limited), private-network allowlist, CSRF protection and strict security headers. It can sit behind a reverse proxy. |
 
 ## How it works

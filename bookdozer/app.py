@@ -37,9 +37,10 @@ from bookdozer.settings import CONFIG, MODELS, PACKAGE, ROOT, WORK, RUNTIME, con
 async def lifespan(app):
     store.init()
     catalogue.sync()
-    from bookdozer import setup_state
+    from bookdozer import setup_state, colab_runner
     setup_state.start()
     worker.start()
+    colab_runner.maybe_resume_autopilot()
     yield
     worker.stop()
 
@@ -412,12 +413,26 @@ def status():
     with store.db() as con:
         queued = con.execute("SELECT count(*) FROM jobs WHERE kind='book' AND status IN ('queued','running','delivering','awaiting_plex')").fetchone()[0]
         colab_queued = con.execute("SELECT count(*) FROM batch_jobs WHERE status IN ('queued','running','awaiting_plex')").fetchone()[0]
-        ready = con.execute("SELECT count(*) FROM jobs WHERE kind='book' AND status='ready'").fetchone()[0]
+        local_ready = con.execute("SELECT count(*) FROM jobs WHERE kind='book' AND status='ready'").fetchone()[0]
+        colab_ready = con.execute("SELECT count(*) FROM batch_jobs WHERE status='ready'").fetchone()[0]
         row = con.execute("SELECT audio_seconds,synthesis_seconds FROM jobs WHERE kind='book' AND status='ready' AND synthesis_seconds>0 ORDER BY updated DESC LIMIT 1").fetchone()
     speed = round(row['audio_seconds'] / row['synthesis_seconds'], 1) if row else None
-    from bookdozer import qwen3_local
-    from bookdozer import setup_state
-    return {'setup': setup_state.snapshot(), 'catalogue': catalogue.counts(), 'queue': queued, 'colab_queue': colab_queued, 'ready': ready, 'worker_alive': bool(worker.THREAD and worker.THREAD.is_alive()), 'engine_ready': qwen3_local.available() or all((MODELS / f).is_file() for f in ['kokoro-v1.0.onnx', 'voices-v1.0.bin']), 'measured_speed': speed, 'plex': plex_delivery.status(), 'catalog_synced': store.meta('catalog_synced')}
+    from bookdozer import colab_runner, qwen3_local, setup_state
+    return {
+        'setup': setup_state.snapshot(),
+        'catalogue': catalogue.counts(),
+        'queue': queued,
+        'colab_queue': colab_queued,
+        'ready': local_ready + colab_ready,
+        'local_ready': local_ready,
+        'colab_ready': colab_ready,
+        'local_fallback_active': colab_runner.local_fallback_active(),
+        'worker_alive': bool(worker.THREAD and worker.THREAD.is_alive()),
+        'engine_ready': qwen3_local.available() or all((MODELS / f).is_file() for f in ['kokoro-v1.0.onnx', 'voices-v1.0.bin']),
+        'measured_speed': speed,
+        'plex': plex_delivery.status(),
+        'catalog_synced': store.meta('catalog_synced'),
+    }
 
 
 @app.get('/api/books')
@@ -704,13 +719,20 @@ class ColabRunnerStartRequest(BaseModel):
     gpu: str = Field(default='A100', max_length=16)
     workers: int = Field(default=3, ge=1, le=4)
     max_books: int = Field(default=0, ge=0, le=250)
-    max_hours: float = Field(default=12.0, ge=0.5, le=22.0)
+    max_hours: float = Field(default=48.0, ge=0.5, le=168.0)
     whisper_model: str = Field(default='small.en', max_length=32)
+    fallback_local: bool = True
 
 
 class ColabRunnerStopRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     force: bool = False
+
+
+class ColabFallbackLocalRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    limit: int = Field(default=15, ge=1, le=25)
+    auto_feed: bool = True
 
 
 @app.get('/api/colab/queue')
@@ -724,14 +746,29 @@ def colab_queue():
             "ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'awaiting_plex' THEN 2 ELSE 3 END, "
             "updated DESC LIMIT 250"
         ).fetchall()
+        ready_rows = con.execute(
+            "SELECT id AS job_id, book_id, title, author, voice_id AS voice, genre_bucket, status, "
+            "chapters_done, chapters_total AS total_chapters, audio_seconds, drive_bundle, error, created, updated "
+            "FROM batch_jobs WHERE status='ready' ORDER BY updated DESC LIMIT 100"
+        ).fetchall()
+        ready_stats = con.execute(
+            "SELECT count(*), coalesce(sum(audio_seconds), 0.0) FROM batch_jobs WHERE status='ready'"
+        ).fetchone()
+        moved_local = int(con.execute("SELECT count(*) FROM batch_jobs WHERE status='local_fallback'").fetchone()[0])
     items = [dict(r) for r in rows]
+    completed = [dict(r) for r in ready_rows]
     queued_cnt = sum(1 for r in items if r['status'] == 'queued')
     running_cnt = sum(1 for r in items if r['status'] == 'running')
     return {
         'queued': queued_cnt,
         'running': running_cnt,
+        'ready': int(ready_stats[0]),
+        'ready_audio_seconds': float(ready_stats[1] or 0.0),
+        'moved_local': moved_local,
+        'local_fallback_active': colab_runner.local_fallback_active(),
         'total': len(items),
         'items': items,
+        'completed': completed,
         'runner': colab_runner.status(quick=True),
         'notebook_url': CONFIG.get('colab_notebook_url', ''),
     }
@@ -755,12 +792,24 @@ def colab_runner_start(payload: ColabRunnerStartRequest):
             max_books=payload.max_books,
             max_hours=payload.max_hours,
             whisper_model=payload.whisper_model,
+            fallback_local=payload.fallback_local,
         )
         return {'started': started, **st}
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(409, str(exc)) from exc
+
+
+@app.post('/api/colab/fallback-local', status_code=202)
+def colab_fallback_local(payload: ColabFallbackLocalRequest | None = None):
+    from bookdozer import colab_runner
+    lim = payload.limit if payload is not None else 15
+    auto_feed = payload.auto_feed if payload is not None else True
+    res = colab_runner.fallback_queued_to_local(limit=lim, wake_fn=worker.WAKE.set, reason='User moved queued books to Local RTX')
+    if auto_feed and res['remaining_queued'] > 0 and res['moved'] > 0:
+        colab_runner.set_local_fallback_active(True, reason='User moved queued books to Local RTX')
+    return res
 
 
 @app.post('/api/colab/runner/stop')

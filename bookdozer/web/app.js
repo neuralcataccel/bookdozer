@@ -488,29 +488,70 @@ function contextChoices(){const supported=state.config?.voices.find(v=>v.id===$(
 function qualityAction(j){if(!j.can_check_quality)return '';const q=j.quality;let label='Quality checks';if(q?.state==='complete')label=q.flags?`${q.flags} to hear · ${q.checked}/${q.total} checked`:`${q.checked}/${q.total} checked`;else if(q?.state==='queued'||q?.state==='running')label='Checks in progress';else if(q?.state==='failed')label='Checks unavailable';return `<button class="text-button quality-link ${q?.flags?'quality-flag':''}" data-quality-job="${j.id}">${escapeHTML(label)}</button>`;}
 const STATUS={review:'Ready for review',queued:'Waiting',running:'Narrating',delivering:'Delivering',awaiting_plex:'Indexing in Plex',ready:'Ready in Plex',failed:'Needs attention',cancelled:'Cancelled'};
 const COLAB_STATUS={queued:'Staged on Drive',running:'Synthesizing on Colab',awaiting_plex:'Indexing in Plex',ready:'Ready in Plex',failed:'Needs attention'};
+function shortGpuName(w){
+  const raw=String(w?.gpu_name||w?.gpu||'').replace(/^NVIDIA\s+/i,'').replace(/-SXM4-40GB/i,' 40GB').replace(/\s+80GB\s+HBM3/i,' 80GB').trim();
+  return raw||w?.gpu||'GPU';
+}
 function renderColabRunner(){
   const r=state.colabRunner;
-  const st=$('colab-runner-status'),lbtn=$('colab-launch-btn'),sbtn=$('colab-stop-btn'),gsel=$('colab-gpu-select'),wsel=$('colab-workers-select');
+  const st=$('colab-runner-status'),strip=$('colab-workers-strip'),lbtn=$('colab-launch-btn'),sbtn=$('colab-stop-btn'),gsel=$('colab-gpu-select'),wsel=$('colab-workers-select');
   if(!r||!st||!lbtn||!sbtn)return;
   const qCnt=(state.colabJobs||[]).filter(x=>x.status==='queued').length;
+  const workersList=Object.values(r.workers||{}).sort((a,b)=>String(a.session||'').localeCompare(String(b.session||'')));
   if(r.running){
     st.classList.remove('hidden','warn');
-    const act=Number(r.active_workers||r.requested_workers||1);
-    st.textContent=`⚡ ${act} Colab GPU${act===1?'':'s'} active (${r.completed||0} delivered${r.failed?` · ${r.failed} failed`:''}): ${r.last_message||r.phase}`;
+    const act=Number(r.active_workers||0);
+    const reqW=Number(r.requested_workers||act||1);
+    const reqGpu=r.requested_gpu||r.gpu||'';
+    const hwSum=r.actual_gpus_summary||'';
+    const fellBack=hwSum&&reqGpu&&!hwSum.toUpperCase().includes(reqGpu.toUpperCase());
+    const hwPart=hwSum?` (${hwSum}${fellBack?` — requested ${reqGpu}`:''})`:(reqGpu?` (requesting ${reqGpu})`:'');
+    const usagePart=r.usage?` · ${r.usage}`:'';
+    st.textContent=`⚡ ${act}/${reqW} Colab GPU${reqW===1?'':'s'} active${hwPart} · ${r.completed||0} delivered${r.failed?` · ${r.failed} failed`:''}${usagePart}`;
+    if(strip){
+      if(workersList.length){
+        strip.classList.remove('hidden');
+        strip.innerHTML=workersList.map(w=>{
+          const isBad=w.phase==='failed'||w.phase==='stopped';
+          const isWaiting=(w.phase==='waiting'||w.phase==='provisioning')&&!w.gpu_name;
+          const cls=isBad?'warn':(isWaiting?'waiting':'active');
+          const hw=shortGpuName(w);
+          const specs=[];
+          if(!isBad&&!isWaiting){
+            if(w.vram_gb)specs.push(`${Math.round(w.vram_gb)}GB`);
+            if(w.batch_size)specs.push(`bs=${w.batch_size}`);
+            if(w.realtime_factor>0)specs.push(`${Number(w.realtime_factor).toFixed(1)}× RT`);
+          }
+          const specTxt=specs.length?` · ${specs.join(' · ')}`:'';
+          const roleLbl=isBad?'inactive':(isWaiting?(w.phase==='waiting'?'retrying':'allocating'):hw);
+          const detail=(isBad||isWaiting)?(w.message||w.phase):(w.title?`${w.title} (${w.chapters_done||0}/${w.chapters_total||0})`:(w.message||w.phase));
+          return `<span class="worker-pill ${cls}" title="${escapeHTML(w.message||w.phase||'')}"><strong>${escapeHTML(w.session||'worker')}</strong> · ${escapeHTML(roleLbl)}${escapeHTML(specTxt)} · ${escapeHTML(detail)}</span>`;
+        }).join('');
+      }else{strip.classList.add('hidden');strip.innerHTML='';}
+    }
     lbtn.classList.add('hidden');
     sbtn.classList.remove('hidden');
     sbtn.disabled=Boolean(r.stop_requested);
     sbtn.textContent=r.stop_requested?'Stopping after active books…':'■ Stop & release GPUs';
     if(gsel)gsel.disabled=true;
     if(wsel)wsel.disabled=true;
+    if($('colab-fallback-local'))$('colab-fallback-local').disabled=true;
   }else{
     sbtn.classList.add('hidden');
     lbtn.classList.remove('hidden');
+    if(strip){strip.classList.add('hidden');strip.innerHTML='';}
+    const isLocalMode=(gsel?.value||'').toUpperCase()==='LOCAL';
     if(gsel)gsel.disabled=false;
-    if(wsel)wsel.disabled=false;
-    if(!r.authenticated){
+    if(wsel)wsel.disabled=isLocalMode;
+    if($('colab-fallback-local'))$('colab-fallback-local').disabled=isLocalMode;
+    if(isLocalMode){
+      lbtn.disabled=qCnt===0;
+      lbtn.textContent=`▶ Run locally on RTX (${qCnt} queued)`;
+      const msg=r.error?`Last run error: ${r.error}`:(r.last_message||'Runs queued books on your local RTX GPU using Qwen3-TTS 1.7B (0 Colab CUs).');
+      st.classList.remove('hidden');st.classList.toggle('warn',Boolean(r.error));st.textContent=msg;
+    }else if(!r.authenticated){
       st.classList.remove('hidden');st.classList.add('warn');
-      st.textContent='One-time Google sign-in required for automated Colab CLI (`colab usage` on host).';
+      st.textContent='One-time Google sign-in required for automated Colab CLI (`colab usage` on host). Switch Engine to Local RTX to run locally.';
       lbtn.disabled=true;lbtn.textContent='Sign-in needed on host';
     }else{
       lbtn.disabled=qCnt===0;
@@ -521,15 +562,19 @@ function renderColabRunner(){
     }
   }
 }
+$('colab-gpu-select')?.addEventListener('change',()=>renderColabRunner());
 $('colab-launch-btn')?.addEventListener('click',async()=>{
-  const btn=$('colab-launch-btn');btn.disabled=true;btn.textContent='Provisioning Colab GPUs…';
+  const btn=$('colab-launch-btn');btn.disabled=true;
+  const gpu=$('colab-gpu-select')?.value||'A100';
+  const isLocal=gpu.toUpperCase()==='LOCAL';
+  btn.textContent=isLocal?'Moving books to local RTX…':'Provisioning Colab GPUs…';
   try{
-    const gpu=$('colab-gpu-select')?.value||'A100';
     const workers=Number($('colab-workers-select')?.value||3);
-    const res=await api('/api/colab/runner/start',{method:'POST',body:JSON.stringify({gpu,workers,max_books:0,max_hours:12.0})});
+    const fallback_local=Boolean($('colab-fallback-local')?.checked??true);
+    const res=await api('/api/colab/runner/start',{method:'POST',body:JSON.stringify({gpu,workers,max_books:0,max_hours:168.0,fallback_local})});
     state.colabRunner=res;
     renderColabRunner();
-    toast(`Launching ${workers} parallel Colab ${gpu} worker${workers===1?'':'s'}! Books deliver automatically and GPUs stop when the queue is empty.`);
+    toast(isLocal?(res.last_message||'Moved queued books to your local RTX GPU (Qwen3-TTS 1.7B).'):`Launching ${workers} parallel Colab ${gpu} worker${workers===1?'':'s'}! Books deliver automatically${fallback_local?' (with local Qwen3-TTS fallback if quota runs out)':''}.`);
     await poll();
   }catch(e){toast(e.message,true);btn.disabled=false;renderColabRunner();}
 });
@@ -543,17 +588,20 @@ $('colab-stop-btn')?.addEventListener('click',async()=>{
   }catch(e){toast(e.message,true);btn.disabled=false;}
 });
 function renderColabJobs(){
-  const sec=$('colab-queue-section'),list=$('colab-queue-list');
+  const sec=$('colab-queue-section'),list=$('colab-queue-list'),doneBox=$('colab-completed-box');
   if(!sec||!list)return;
   const items=state.colabJobs||[];
+  const completed=state.colabCompleted||[];
+  const readyCnt=Number(state.colabReadyCount||completed.length||0);
+  const readySec=Number(state.colabReadySeconds||0);
+  const movedLocal=Number(state.colabMovedLocal||0);
   const runnerActive=Boolean(state.colabRunner?.running);
-  sec.classList.toggle('hidden',items.length===0&&!runnerActive);
+  sec.classList.toggle('hidden',items.length===0&&readyCnt===0&&!runnerActive);
   renderColabRunner();
   const workersMap=state.colabRunner?.workers||{};
-  const sig=JSON.stringify({items,msg:state.colabRunner?.last_message||'',workers:workersMap});
+  const sig=JSON.stringify({items,completed,readyCnt,readySec,movedLocal,msg:state.colabRunner?.last_message||'',workers:workersMap});
   if(sig===state.colabSignature)return;
   state.colabSignature=sig;
-  if(!items.length){list.innerHTML='';return;}
   const qCnt=items.filter(x=>x.status==='queued').length;
   const rCnt=items.filter(x=>x.status==='running').length;
   const sum=$('colab-queue-summary');
@@ -561,30 +609,55 @@ function renderColabJobs(){
     const parts=[];
     if(qCnt)parts.push(`${fmt(qCnt)} queued`);
     if(rCnt)parts.push(`${fmt(rCnt)} synthesizing`);
+    if(readyCnt)parts.push(`${fmt(readyCnt)} delivered on Colab${readySec>0?` (${(readySec/3600).toFixed(1)}h)`:''}`);
+    if(movedLocal)parts.push(`${fmt(movedLocal)} handed off to local RTX`);
     sum.textContent=(parts.length?parts.join(' · ')+' — ':'')+'auto-delivers to Plex & ABS and shuts down all Colab GPUs when finished.';
   }
-  const workerByJob=new Map(Object.values(workersMap).filter(w=>w&&w.job_id).map(w=>[w.job_id,w]));
-  list.innerHTML=items.map(j=>{
-    const voice=state.config.voices.find(v=>v.id===j.voice)?.name||j.voice||'Qwen3 Baritone';
-    const book={id:j.book_id,title:j.title,cover:`/api/books/${j.book_id}/cover`};
-    const w=workerByJob.get(j.job_id);
-    const chDone=Math.max(Number(j.chapters_done||0),Number(w?.chapters_done||0));
-    const chTot=Number(j.total_chapters||w?.chapters_total||0);
-    const ch=chTot?`${chDone?chDone+'/':''}${chTot} ${chTot===1?'chapter':'chapters'}`:'';
-    const rec=j.audio_seconds?` · ${clock(j.audio_seconds)} recorded`:'';
-    const pct=chTot>0?Math.min(100,Math.round((chDone/chTot)*100)):0;
-    const isRunning=j.status==='running';
-    const stCls=j.status==='queued'?'colab-queued':escapeHTML(j.status);
-    const badgeTxt=isRunning&&w?.gpu?`☁ ${w.gpu} · ${pct}%`:`☁ ${COLAB_STATUS[j.status]||j.status}`;
-    const bar=isRunning?`<progress class="job-progress" max="100" value="${pct}" aria-label="${escapeHTML(j.title)} progress">${pct}%</progress>`:'';
-    const subMsg=isRunning&&w?.message?w.message:(isRunning&&state.colabRunner?.current_job_id===j.job_id&&state.colabRunner?.last_message?state.colabRunner.last_message:(j.drive_bundle||'gdrive:BookdozerBatch/queue/'+j.job_id));
-    return `<article class="job-card colab-job-card"><div class="job-cover">${coverMarkup(book)}</div><div class="job-main"><div class="job-heading"><div><h3>${escapeHTML(j.title)}</h3><span class="job-author">${escapeHTML(j.author||'')}</span></div><span class="job-status ${stCls}">${escapeHTML(badgeTxt)}</span></div><div class="job-meta">${escapeHTML(voice)} · Qwen3-TTS 1.7B${ch?' · '+escapeHTML(ch):''}${escapeHTML(rec)}</div>${bar}<div class="job-bottom"><span class="job-message">${escapeHTML(subMsg)}</span></div>${j.error?`<p class="job-error">${escapeHTML(j.error)}</p>`:''}</div></article>`;
-  }).join('');
+  if(!items.length){list.innerHTML='';}
+  else{
+    const workerByJob=new Map(Object.values(workersMap).filter(w=>w&&w.job_id).map(w=>[w.job_id,w]));
+    list.innerHTML=items.map(j=>{
+      const voice=state.config.voices.find(v=>v.id===j.voice)?.name||j.voice||'Qwen3 Baritone';
+      const book={id:j.book_id,title:j.title,cover:`/api/books/${j.book_id}/cover`};
+      const w=workerByJob.get(j.job_id);
+      const chDone=Math.max(Number(j.chapters_done||0),Number(w?.chapters_done||0));
+      const chTot=Number(j.total_chapters||w?.chapters_total||0);
+      const ch=chTot?`${chDone?chDone+'/':''}${chTot} ${chTot===1?'chapter':'chapters'}`:'';
+      const rec=j.audio_seconds?` · ${clock(j.audio_seconds)} recorded`:'';
+      const pct=chTot>0?Math.min(100,Math.round((chDone/chTot)*100)):0;
+      const isRunning=j.status==='running';
+      const stCls=j.status==='queued'?'colab-queued':escapeHTML(j.status);
+      const badgeParts=[];
+      if(isRunning&&w){
+        badgeParts.push(shortGpuName(w));
+        if(w.batch_size)badgeParts.push(`bs=${w.batch_size}`);
+        if(w.realtime_factor>0)badgeParts.push(`${Number(w.realtime_factor).toFixed(1)}× RT`);
+        badgeParts.push(`${pct}%`);
+      }
+      const badgeTxt=badgeParts.length?`☁ ${badgeParts.join(' · ')}`:`☁ ${COLAB_STATUS[j.status]||j.status}`;
+      const workerTag=isRunning&&w?.session?` · ${w.session}`:'';
+      const bar=isRunning?`<progress class="job-progress" max="100" value="${pct}" aria-label="${escapeHTML(j.title)} progress">${pct}%</progress>`:'';
+      const subMsg=isRunning&&w?.message?w.message:(isRunning&&state.colabRunner?.current_job_id===j.job_id&&state.colabRunner?.last_message?state.colabRunner.last_message:(j.drive_bundle||'gdrive:BookdozerBatch/queue/'+j.job_id));
+      return `<article class="job-card colab-job-card"><div class="job-cover">${coverMarkup(book)}</div><div class="job-main"><div class="job-heading"><div><h3>${escapeHTML(j.title)}</h3><span class="job-author">${escapeHTML(j.author||'')}</span></div><span class="job-status ${stCls}">${escapeHTML(badgeTxt)}</span></div><div class="job-meta">☁ Colab · ${escapeHTML(voice)} · Qwen3-TTS 1.7B${escapeHTML(workerTag)}${ch?' · '+escapeHTML(ch):''}${escapeHTML(rec)}</div>${bar}<div class="job-bottom"><span class="job-message">${escapeHTML(subMsg)}</span></div>${j.error?`<p class="job-error">${escapeHTML(j.error)}</p>`:''}</div></article>`;
+    }).join('');
+  }
+  if(doneBox){
+    if(completed.length){
+      const wasOpen=doneBox.querySelector('details')?.open;
+      doneBox.classList.remove('hidden');
+      const hrsTxt=readySec>0?` · ${(readySec/3600).toFixed(1)} hrs recorded`:'';
+      doneBox.innerHTML=`<details class="colab-completed-details"${wasOpen?' open':''}><summary>☁ Delivered on Colab (${fmt(readyCnt)} ${readyCnt===1?'book':'books'}${hrsTxt})</summary><div class="colab-completed-list">${completed.map(j=>{
+        const voice=state.config.voices.find(v=>v.id===j.voice)?.name||j.voice||'Qwen3 Baritone';
+        const dur=j.audio_seconds?`${(Number(j.audio_seconds)/3600).toFixed(1)}h`:'';
+        return `<div class="colab-completed-item"><div><strong>${escapeHTML(j.title)}</strong> <span class="job-author">${escapeHTML(j.author||'')}</span></div><div class="colab-completed-meta">☁ Colab · Qwen3-TTS 1.7B · ${escapeHTML(voice)}${dur?' · '+escapeHTML(dur):''}</div></div>`;
+      }).join('')}</div></details>`;
+    }else{doneBox.classList.add('hidden');doneBox.innerHTML='';}
+  }
 }
-function renderJobs(){renderColabJobs();const books=state.jobs.filter(j=>j.kind==='book');const hasColab=(state.colabJobs||[]).length>0||Boolean(state.colabRunner?.running);if($('local-queue-heading'))$('local-queue-heading').classList.toggle('hidden',!(books.length>0&&hasColab));$('queue-empty').classList.toggle('hidden',books.length>0||hasColab);const signature=JSON.stringify(books);if(signature===state.queueSignature)return;state.queueSignature=signature;const html=books.map(j=>{const voice=state.config.voices.find(v=>v.id===j.options.voice)?.name||j.options.voice;const style=state.config.styles.find(s=>s.id===j.options.style)?.name||j.options.style;const book={id:j.book_id,title:j.title,cover:`/api/books/${j.book_id}/cover`};let actions='';if(j.status==='ready')actions=(j.can_repair?`<button class="text-button" data-action="repair" data-job="${j.id}">Repair chapter</button>`:'')+(j.plex_url?`<a class="primary" href="${escapeHTML(j.plex_url)}" target="_blank" rel="noopener noreferrer">Open in Plex ↗</a>`:'');else if(j.status==='review')actions=`<button class="primary" data-action="approve-repair" data-job="${j.id}">Publish new edition</button><button class="text-button" data-action="cancel" data-job="${j.id}">Discard repair</button>`;else if(['queued','running'].includes(j.status))actions=`<button class="text-button" data-action="cancel" data-job="${j.id}">${j.cancel_requested?'Cancelling…':'Cancel'}</button>`;else if(['failed','cancelled','awaiting_plex'].includes(j.status))actions=`<button class="text-button" data-action="retry" data-job="${j.id}">${j.status==='awaiting_plex'?(state.config.delivery==='plex'?'Check Plex again':'Check again'):'Resume conversion'}</button>`;actions=qualityAction(j)+actions;const progress=j.status==='ready'||j.status==='awaiting_plex'?100:j.progress;let message=j.message;if(j.status==='running'&&j.total_chunks)message+=` · ${j.done_chunks}/${j.total_chunks} passages${j.eta_seconds?' · about '+clock(j.eta_seconds)+' left':''}`;return `<article class="job-card" data-job-card="${j.id}"><div class="job-cover">${coverMarkup(book)}</div><div class="job-main"><div class="job-heading"><div><h3>${escapeHTML(j.title)}</h3><span class="job-author">${escapeHTML(j.author)}</span></div><span class="job-status ${escapeHTML(j.status)}">${escapeHTML(STATUS[j.status]||j.status)}</span></div><div class="job-meta">${escapeHTML(voice)} · ${escapeHTML(style)} · ${Number(j.options.pace).toFixed(2)}×${j.audio_seconds?' · '+clock(j.audio_seconds)+' recorded':''}${j.total_chapters?' · '+j.total_chapters+' '+(j.total_chapters===1?'chapter':'chapters'):''}</div><progress class="job-progress" max="100" value="${progress}" aria-label="${escapeHTML(j.title)} conversion progress">${progress}%</progress><div class="job-bottom"><span class="job-message">${escapeHTML(message)}</span><div class="job-actions">${actions}</div></div>${j.repair_audio_url?`<p class="field-help">Listen to the repaired chapter before publishing:</p><audio controls preload="none" src="${escapeHTML(j.repair_audio_url)}" class="repair-player"></audio>`:''}${j.error?`<p class="job-error">${escapeHTML(j.error)}</p>`:''}</div></article>`;}).join('');const list=$('queue-list'),template=document.createElement('template');template.innerHTML=html;const prior=new Map([...list.children].map(n=>[n.dataset.jobCard,n]));const keys=new Map(books.map(j=>[j.id,JSON.stringify({...j,quality:null})]));const kept=new Set();[...template.content.children].forEach((fresh,i)=>{const old=prior.get(fresh.dataset.jobCard),key=keys.get(fresh.dataset.jobCard);const node=old?.dataset.renderKey===key?old:fresh;kept.add(node);if(node===old){const a=old.querySelector('[data-quality-job]'),b=fresh.querySelector('[data-quality-job]');if(a&&b){a.textContent=b.textContent;a.className=b.className;}}node.dataset.renderKey=key;if(list.children[i]!==node)list.insertBefore(node,list.children[i]||null);});for(const node of [...list.children])if(!kept.has(node))node.remove();}
+function renderJobs(){renderColabJobs();const books=state.jobs.filter(j=>j.kind==='book');const hasColab=(state.colabJobs||[]).length>0||Number(state.colabReadyCount||0)>0||Boolean(state.colabRunner?.running);if($('local-queue-heading')){$('local-queue-heading').classList.toggle('hidden',!(books.length>0&&hasColab));const q3Cnt=books.filter(j=>j.options?.tts_engine==='qwen3'||String(j.options?.voice||'').startsWith('qwen3')||String(j.options?._engine?.runtime||'').startsWith('qwen3')).length;const legCnt=books.length-q3Cnt;const actCnt=books.filter(j=>['queued','running','delivering','awaiting_plex'].includes(j.status)).length;if($('local-queue-title')){$('local-queue-title').textContent=`Local RTX Conversions (${actCnt?actCnt+' active · ':''}${q3Cnt} Qwen3${legCnt?` · ${legCnt} legacy Kokoro`:''})`;}}$('queue-empty').classList.toggle('hidden',books.length>0||hasColab);const signature=JSON.stringify(books);if(signature===state.queueSignature)return;state.queueSignature=signature;const html=books.map(j=>{const voice=state.config.voices.find(v=>v.id===j.options.voice)?.name||j.options.voice;const style=state.config.styles.find(s=>s.id===j.options.style)?.name||j.options.style;const isQ3=j.options?.tts_engine==='qwen3'||String(j.options?.voice||'').startsWith('qwen3')||String(j.options?._engine?.runtime||'').startsWith('qwen3');const engTag=isQ3?'🖥 Local RTX · Qwen3-TTS 1.7B':'🖥 Local · Kokoro (legacy)';const book={id:j.book_id,title:j.title,cover:`/api/books/${j.book_id}/cover`};let actions='';if(j.status==='ready')actions=(j.can_repair?`<button class="text-button" data-action="repair" data-job="${j.id}">Repair chapter</button>`:'')+(j.plex_url?`<a class="primary" href="${escapeHTML(j.plex_url)}" target="_blank" rel="noopener noreferrer">Open in Plex ↗</a>`:'');else if(j.status==='review')actions=`<button class="primary" data-action="approve-repair" data-job="${j.id}">Publish new edition</button><button class="text-button" data-action="cancel" data-job="${j.id}">Discard repair</button>`;else if(['queued','running'].includes(j.status))actions=`<button class="text-button" data-action="cancel" data-job="${j.id}">${j.cancel_requested?'Cancelling…':'Cancel'}</button>`;else if(['failed','cancelled','awaiting_plex'].includes(j.status))actions=`<button class="text-button" data-action="retry" data-job="${j.id}">${j.status==='awaiting_plex'?(state.config.delivery==='plex'?'Check Plex again':'Check again'):'Resume conversion'}</button>`;actions=qualityAction(j)+actions;const progress=j.status==='ready'||j.status==='awaiting_plex'?100:j.progress;let message=j.message;if(j.status==='running'&&j.total_chunks)message+=` · ${j.done_chunks}/${j.total_chunks} passages${j.eta_seconds?' · about '+clock(j.eta_seconds)+' left':''}`;return `<article class="job-card" data-job-card="${j.id}"><div class="job-cover">${coverMarkup(book)}</div><div class="job-main"><div class="job-heading"><div><h3>${escapeHTML(j.title)}</h3><span class="job-author">${escapeHTML(j.author)}</span></div><span class="job-status ${escapeHTML(j.status)}">${escapeHTML(STATUS[j.status]||j.status)}</span></div><div class="job-meta"><span class="engine-tag ${isQ3?'qwen3':'legacy'}">${engTag}</span> · ${escapeHTML(voice)} · ${escapeHTML(style)} · ${Number(j.options.pace).toFixed(2)}×${j.audio_seconds?' · '+clock(j.audio_seconds)+' recorded':''}${j.total_chapters?' · '+j.total_chapters+' '+(j.total_chapters===1?'chapter':'chapters'):''}</div><progress class="job-progress" max="100" value="${progress}" aria-label="${escapeHTML(j.title)} conversion progress">${progress}%</progress><div class="job-bottom"><span class="job-message">${escapeHTML(message)}</span><div class="job-actions">${actions}</div></div>${j.repair_audio_url?`<p class="field-help">Listen to the repaired chapter before publishing:</p><audio controls preload="none" src="${escapeHTML(j.repair_audio_url)}" class="repair-player"></audio>`:''}${j.error?`<p class="job-error">${escapeHTML(j.error)}</p>`:''}</div></article>`;}).join('');const list=$('queue-list'),template=document.createElement('template');template.innerHTML=html;const prior=new Map([...list.children].map(n=>[n.dataset.jobCard,n]));const keys=new Map(books.map(j=>[j.id,JSON.stringify({...j,quality:null})]));const kept=new Set();[...template.content.children].forEach((fresh,i)=>{const old=prior.get(fresh.dataset.jobCard),key=keys.get(fresh.dataset.jobCard);const node=old?.dataset.renderKey===key?old:fresh;kept.add(node);if(node===old){const a=old.querySelector('[data-quality-job]'),b=fresh.querySelector('[data-quality-job]');if(a&&b){a.textContent=b.textContent;a.className=b.className;}}node.dataset.renderKey=key;if(list.children[i]!==node)list.insertBefore(node,list.children[i]||null);});for(const node of [...list.children])if(!kept.has(node))node.remove();}
 $('queue-list').addEventListener('click',async e=>{const button=e.target.closest('[data-action]');if(!button)return;if(button.dataset.action==='repair'){openRepair(button.dataset.job);return;}button.disabled=true;try{await api(`/api/jobs/${button.dataset.job}/${button.dataset.action}`,{method:'POST',body:'{}'});await poll();}catch(error){toast(error.message,true);button.disabled=false;}});
 let polling=false;
-async function poll(){if(polling||!state.config)return;polling=true;try{const [status,result,colab]=await Promise.all([api('/api/status'),api('/api/jobs'),api('/api/colab/queue').catch(()=>({items:[],queued:0,runner:null}))]);state.jobs=result.items;state.colabJobs=colab.items||[];state.colabRunner=colab.runner||null;const totalQueued=(status.queue||0)+(status.colab_queue||0);renderSetupBanner(status.setup);const cat=status.catalogue,works=cat.unique_works??cat.total,ready=cat.unique_supported??cat.supported;$('stat-books').textContent=fmt(works);$('stat-books').title=`${fmt(cat.total)} catalog records incl. duplicate editions and formats`;$('stat-supported').textContent=fmt(ready);$('stat-supported').title=`${fmt(cat.supported)} records in a supported format`;$('stat-ready').textContent=fmt(status.ready);$('nav-total').textContent=fmt(works);$('nav-queued').textContent=totalQueued;$('system-state').textContent=status.worker_alive?'Local narrator online':'Narrator offline';$('narrator-state').textContent=totalQueued?`${totalQueued} ${totalQueued===1?'book':'books'} queued (${status.queue||0} local · ${status.colab_queue||0} Colab)`:'Your narrator is ready';if(state.view==='queue')renderJobs();if(state.previewId){const job=state.jobs.find(j=>j.id===state.previewId);if(job)showPreview(job);}}catch{$('system-state').textContent='Reconnecting…';}finally{polling=false;}}
+async function poll(){if(polling||!state.config)return;polling=true;try{const [status,result,colab]=await Promise.all([api('/api/status'),api('/api/jobs'),api('/api/colab/queue').catch(()=>({items:[],completed:[],queued:0,ready:0,ready_audio_seconds:0,moved_local:0,runner:null}))]);state.jobs=result.items;state.colabJobs=colab.items||[];state.colabCompleted=colab.completed||[];state.colabReadyCount=Number(colab.ready||0);state.colabReadySeconds=Number(colab.ready_audio_seconds||0);state.colabMovedLocal=Number(colab.moved_local||0);state.colabRunner=colab.runner||null;const totalQueued=(status.queue||0)+(status.colab_queue||0);renderSetupBanner(status.setup);const cat=status.catalogue,works=cat.unique_works??cat.total,ready=cat.unique_supported??cat.supported;$('stat-books').textContent=fmt(works);$('stat-books').title=`${fmt(cat.total)} catalog records incl. duplicate editions and formats`;$('stat-supported').textContent=fmt(ready);$('stat-supported').title=`${fmt(cat.supported)} records in a supported format`;$('stat-ready').textContent=fmt(status.ready);$('stat-ready').title=`${fmt(status.colab_ready||0)} delivered on Colab · ${fmt(status.local_ready||0)} on local RTX`;$('nav-total').textContent=fmt(works);$('nav-queued').textContent=totalQueued;$('system-state').textContent=status.worker_alive?'Local narrator online':'Narrator offline';$('narrator-state').textContent=totalQueued?`${totalQueued} ${totalQueued===1?'book':'books'} queued (${status.queue||0} local · ${status.colab_queue||0} Colab)`:'Your narrator is ready';if(state.view==='queue')renderJobs();if(state.previewId){const job=state.jobs.find(j=>j.id===state.previewId);if(job)showPreview(job);}}catch{$('system-state').textContent='Reconnecting…';}finally{polling=false;}}
 
 async function init(){try{state.config=await api('/api/config');$('contextual-pauses').checked=!!state.config.capabilities.contextual_pauses;$('contextual-pauses').disabled=!state.config.capabilities.contextual_pauses;$('nav-auditions').classList.toggle('hidden',!state.config.capabilities.auditions);$('voice').innerHTML=state.config.voices.map(v=>`<option value="${escapeHTML(v.id)}">${escapeHTML(v.name)} — ${escapeHTML(v.description)}</option>`).join('');$('voice').value=state.config.default_voice||state.config.voices[0].id;if($('basket-voice')){$('basket-voice').innerHTML='<option value="auto">Auto-cast by genre (Recommended)</option>'+state.config.voices.map(v=>`<option value="${escapeHTML(v.id)}">${escapeHTML(v.name)} — ${escapeHTML(v.description)}</option>`).join('');}$('style-options').innerHTML=state.config.styles.map(s=>`<button class="style-button" data-style="${s.id}">${escapeHTML(s.name)}</button>`).join('');$('delivery-library').textContent=state.config.library;if(state.config.delivery!=='plex'){STATUS.awaiting_plex=COLAB_STATUS.awaiting_plex='Publishing';STATUS.ready=COLAB_STATUS.ready='Ready';}document.querySelectorAll('[data-list-label]').forEach(el=>{el.textContent=WANT();});const media={plex:'Plex',audiobookshelf:'Audiobookshelf'}[state.config.delivery];if(media)document.querySelectorAll('[data-media-name]').forEach(el=>{el.textContent=media;});if(state.config.delivery==='plex')document.querySelectorAll('[data-plex-text]').forEach(el=>{el.textContent=el.dataset.plexText;});document.documentElement.style.setProperty('--cover-label',JSON.stringify((state.config.library_name||'Bookdozer').toUpperCase()));const ws=(state.config.library_name||'Your Library');$('workspace-name').textContent=ws.toUpperCase();$('workspace-avatar').textContent=ws.split(/\s+/).filter(w=>!/^(the|a|an|of)$/i.test(w)).map(w=>w[0]).join('').slice(0,2).toUpperCase()||'BK';let saved={};try{saved=JSON.parse(localStorage.getItem('bookdozer-options')||'{}');}catch{}if(state.config.voices.some(v=>v.id===saved.voice))$('voice').value=saved.voice;if(Number(saved.pace)>=.75&&Number(saved.pace)<=1.25)$('pace').value=saved.pace;$('pace-label').textContent=Number($('pace').value).toFixed(2)+'×';if(typeof saved.skip_notes==='boolean')$('skip-notes').checked=saved.skip_notes;if(typeof saved.skip_frontmatter==='boolean')$('skip-frontmatter').checked=saved.skip_frontmatter;setStyle(state.config.styles.some(s=>s.id===saved.style)?saved.style:'natural',false);applyOptions({...selectedOptions(),...saved,style:state.style});setView(location.hash==='#queue'?'queue':location.hash==='#auditions'&&state.config.capabilities.auditions?'auditions':'library');await Promise.all([loadFacets(),loadBooks(),poll(),loadProfiles()]);if(state.facets?.basket_batch?.running)watchBasketColabBatch();document.dispatchEvent(new Event('bookdozer-ready'));setInterval(poll,3000);}catch(error){$('book-grid').innerHTML=`<div class="load-error">${escapeHTML(error.message)} Refresh this page to reconnect.</div>`;}}
 init();
