@@ -149,14 +149,20 @@ class LocalQwen3Runner:
             raise RuntimeError('CUDA GPU is not available in qwen3-env.')
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
+        try:
+            torch.set_float32_matmul_precision('high')
+        except Exception:
+            pass
         local_dir = snapshot_download(repo_id=model_id, cache_dir=str(self.hf_cache_dir / 'hub'))
         dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        import importlib.util as _iu
+        attn_impl = 'flash_attention_2' if _iu.find_spec('flash_attn') is not None else 'sdpa'
         try:
             self.model = Qwen3TTSModel.from_pretrained(
                 local_dir,
                 device_map=self.device,
                 dtype=dtype,
-                attn_implementation='sdpa',
+                attn_implementation=attn_impl,
             )
         except Exception:
             self.model = Qwen3TTSModel.from_pretrained(
@@ -164,6 +170,14 @@ class LocalQwen3Runner:
                 device_map=self.device,
                 dtype=dtype,
             )
+        if os.environ.get('BOOKDOZER_QWEN3_COMPILE', '1') != '0':
+            try:
+                cp = getattr(getattr(getattr(self.model, 'model', None), 'talker', None), 'code_predictor', None)
+                cp_inner = getattr(cp, 'model', None)
+                if cp_inner is not None and hasattr(torch, 'compile'):
+                    cp.model = torch.compile(cp_inner, mode='default', dynamic=True)
+            except Exception:
+                pass
         self.loaded_model_id = model_id
 
     def _voice_prompt(self, voice_ref_id):
@@ -183,9 +197,15 @@ class LocalQwen3Runner:
         self.prompt_cache[voice_ref_id] = prompt_items
         return prompt_items
 
+    @staticmethod
+    def _batch_max_new_tokens(texts):
+        max_words = max((len((t or '').split()) for t in texts), default=20)
+        return min(1536, max(192, int(max_words * 15 + 128)))
+
     def _synth_group(self, texts, mode, voice_ref_id, speaker, instruct, language='English'):
         import torch
         n = len(texts)
+        max_toks = self._batch_max_new_tokens(texts)
         with torch.inference_mode():
             if mode == 'base_clone':
                 prompt_items = self._voice_prompt(voice_ref_id)
@@ -194,12 +214,14 @@ class LocalQwen3Runner:
                         text=texts[0],
                         language=language,
                         voice_clone_prompt=prompt_items,
+                        max_new_tokens=max_toks,
                     )
                 else:
                     wavs, sr = self.model.generate_voice_clone(
                         text=list(texts),
                         language=[language] * n,
                         voice_clone_prompt=prompt_items,
+                        max_new_tokens=max_toks,
                     )
             else:
                 if n == 1:
@@ -208,6 +230,7 @@ class LocalQwen3Runner:
                         language=language,
                         speaker=speaker or 'Aiden',
                         instruct=instruct or '',
+                        max_new_tokens=max_toks,
                     )
                 else:
                     wavs, sr = self.model.generate_custom_voice(
@@ -215,6 +238,7 @@ class LocalQwen3Runner:
                         language=[language] * n,
                         speaker=[speaker or 'Aiden'] * n,
                         instruct=[instruct or ''] * n,
+                        max_new_tokens=max_toks,
                     )
         return list(wavs), int(sr)
 

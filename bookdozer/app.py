@@ -12,6 +12,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
@@ -46,6 +47,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title='Bookdozer', docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=512)
 NETWORKS = [ipaddress.ip_network(value) for value in CONFIG.get('allowed_networks',['127.0.0.0/8','::1/128'])]
 HOSTS = set(CONFIG.get('allowed_hosts',['localhost','127.0.0.1','[::1]']))
 PUBLIC_HOST = CONFIG.get('public_hostname')
@@ -648,7 +650,7 @@ def cover(bid: int):
         path = None
     if not path:
         raise HTTPException(404, 'No cover available.')
-    return FileResponse(path, media_type='image/jpeg', headers={'Cache-Control': 'private, max-age=3600'})
+    return FileResponse(path, media_type='image/jpeg', headers={'Cache-Control': 'private, max-age=86400'})
 
 
 @app.get('/api/jobs')

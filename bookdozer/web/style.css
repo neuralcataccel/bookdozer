@@ -89,7 +89,7 @@
 .clear-chips{font-size:11px;color:#825444;background:transparent;padding:4px 8px;text-decoration:underline}
 
 /* Rich Grid Cards */
-.book-card{cursor:pointer}
+.book-card{cursor:pointer;content-visibility:auto;contain-intrinsic-size:200px 340px}
 .cover-badges-top{position:absolute;top:7px;left:7px;right:34px;display:flex;flex-wrap:wrap;gap:4px;z-index:2;pointer-events:none}
 .status-pill{font-size:9px;font-weight:600;letter-spacing:.4px;padding:3px 7px;border-radius:4px;backdrop-filter:blur(4px);line-height:1.15;box-shadow:0 1px 4px #00000028}
 .status-pill.plex{background:#2b2e33e6;color:#f5f4e8}

@@ -574,12 +574,29 @@ class Qwen3FakeDryRunEngine:
         return out, RATE, retries
 
 
-def _ffmpeg(args):
+def _ffmpeg(args, input_bytes=None):
     cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y', *args]
-    res = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace',
-                         timeout=1200, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    res = subprocess.run(
+        cmd,
+        input=input_bytes,
+        capture_output=True,
+        timeout=1200,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+    )
     if res.returncode != 0:
-        raise RuntimeError('ffmpeg failed: ' + res.stderr[-500:])
+        err_txt = (res.stderr or b'').decode('utf-8', errors='replace')
+        raise RuntimeError('ffmpeg failed: ' + err_txt[-500:])
+
+
+def _encode_pcm_to_mp3(full_audio, sample_rate, bitrate, out_mp3):
+    """Pipe PCM-16 directly into ffmpeg stdin — avoids temp WAV disk I/O per chapter."""
+    pcm16 = np.clip(np.asarray(full_audio, dtype=np.float32), -1.0, 1.0)
+    raw = (pcm16 * 32767.0).astype('<i2', copy=False).tobytes()
+    _ffmpeg(
+        ['-f', 's16le', '-ar', str(sample_rate), '-ac', '1', '-i', 'pipe:0',
+         '-c:a', 'libmp3lame', '-b:a', bitrate, '-ar', str(sample_rate), '-ac', '1', str(out_mp3)],
+        input_bytes=raw,
+    )
 
 
 def _tag_mp3(path, packet, chapter_title, ch_num, total_chapters, cover_bytes):
@@ -675,21 +692,33 @@ def run_whisper_qa(bundle_dir, manifest, packet, whisper_model='small.en', max_s
     qa_tmp.mkdir(exist_ok=True)
     results = []
     try:
-        for idx, s in enumerate(candidates):
+        # Extract all sampled QA clips in parallel before transcribing.
+        def _extract_sample(item):
+            idx, s = item
             wav = qa_tmp / f'sample-{idx:03}.wav'
             _ffmpeg(['-ss', str(s['start']), '-i', str(s['file']), '-t', str(s['duration']), '-ar', '16000', '-ac', '1', str(wav)])
+            return idx, wav
+
+        wav_paths = {}
+        with ThreadPoolExecutor(max_workers=min(4, max(1, len(candidates)))) as ex_pool:
+            for idx, wav in ex_pool.map(_extract_sample, enumerate(candidates)):
+                wav_paths[idx] = wav
+
+        for idx, s in enumerate(candidates):
+            wav = wav_paths[idx]
             audio_16k, _ = sf.read(wav, dtype='float32')
             if audio_16k.ndim > 1:
                 audio_16k = audio_16k.mean(axis=1)
+            beam = 3 if active_device == 'cuda' else 1
             try:
-                segs, _ = model.transcribe(audio_16k, language='en', beam_size=5, vad_filter=False, condition_on_previous_text=False)
+                segs, _ = model.transcribe(audio_16k, language='en', beam_size=beam, vad_filter=False, condition_on_previous_text=False)
                 transcript = ' '.join(seg.text.strip() for seg in segs)
             except RuntimeError:
                 if active_device != 'cpu':
                     # Colab CUDA 13 runtimes lack libcublas.so.12 required by ctranslate2 GPU; fall back cleanly to CPU int8.
                     active_device = 'cpu'
                     model = WhisperModel(whisper_model, device='cpu', compute_type='int8')
-                    segs, _ = model.transcribe(audio_16k, language='en', beam_size=5, vad_filter=False, condition_on_previous_text=False)
+                    segs, _ = model.transcribe(audio_16k, language='en', beam_size=1, vad_filter=False, condition_on_previous_text=False)
                     transcript = ' '.join(seg.text.strip() for seg in segs)
                 else:
                     raise
@@ -718,7 +747,40 @@ def run_whisper_qa(bundle_dir, manifest, packet, whisper_model='small.en', max_s
     }
 
 
-def _synthesize_chapter(ch_pkt, ch_plan, packet, engine, slot, out_dir, cover_bytes, engine_desc):
+def _finalize_chapter_audio(full_audio, sample_rate, bitrate, packet, ch_pkt, cnum, mp3_name, mp3_path,
+                            meta_path, out_dir, cover_bytes, t0, offset, inserted_samples, retried_segments, chunks_index):
+    """Encode PCM directly via ffmpeg stdin pipe (no temp WAV), ID3-tag, hash, and flush atomic checkpoint."""
+    tmp_mp3 = out_dir / f'chapter-{cnum:04}.tmp.mp3'
+    try:
+        _encode_pcm_to_mp3(full_audio, sample_rate, bitrate, tmp_mp3)
+        _tag_mp3(tmp_mp3, packet, ch_pkt['title'], cnum, packet['total_chapters'], cover_bytes)
+        tmp_mp3.replace(mp3_path)
+    finally:
+        tmp_mp3.unlink(missing_ok=True)
+
+    synth_seconds = time.perf_counter() - t0
+    meta = {
+        'schema': 1,
+        'edition_key': packet['edition_key'],
+        'number': cnum,
+        'title': ch_pkt['title'],
+        'file': mp3_name,
+        'bytes': mp3_path.stat().st_size,
+        'sha256': sha256_file(mp3_path),
+        'audio_seconds': offset,
+        'synthesis_seconds': round(synth_seconds, 3),
+        'inserted_pause_samples': inserted_samples,
+        'retried_segments': retried_segments,
+        'chunks': chunks_index,
+    }
+    tmp_meta = meta_path.with_suffix('.tmp.json')
+    tmp_meta.write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
+    tmp_meta.replace(meta_path)
+    print(f"  [ch {cnum}/{packet['total_chapters']}] {ch_pkt['title']}: {offset:.1f}s audio in {synth_seconds:.1f}s ({offset/max(0.01, synth_seconds):.2f}x RT, retries={retried_segments})", flush=True)
+    return meta
+
+
+def _synthesize_chapter(ch_pkt, ch_plan, packet, engine, slot, out_dir, cover_bytes, engine_desc, encode_pool=None):
     """Render one chapter, apply optional rule pauses, encode MP3, tag, and flush checkpoint."""
     cnum = ch_pkt['number']
     mp3_name = f"{cnum:03} - {safe_name(ch_pkt['title'], 100)}.mp3"
@@ -802,38 +864,12 @@ def _synthesize_chapter(ch_pkt, ch_plan, packet, engine, slot, out_dir, cover_by
         offset += dur
 
     full_audio = np.concatenate(pcm_list)
-    tmp_wav = out_dir / f'chapter-{cnum:04}.tmp.wav'
-    tmp_mp3 = out_dir / f'chapter-{cnum:04}.tmp.mp3'
     bitrate = '128k' if is_qwen3 else '96k'
-    try:
-        sf.write(tmp_wav, full_audio, sample_rate, subtype='PCM_16')
-        _ffmpeg(['-i', str(tmp_wav), '-c:a', 'libmp3lame', '-b:a', bitrate, '-ar', str(sample_rate), '-ac', '1', str(tmp_mp3)])
-        _tag_mp3(tmp_mp3, packet, ch_pkt['title'], cnum, packet['total_chapters'], cover_bytes)
-        tmp_mp3.replace(mp3_path)
-    finally:
-        tmp_wav.unlink(missing_ok=True)
-        tmp_mp3.unlink(missing_ok=True)
-
-    synth_seconds = time.perf_counter() - t0
-    meta = {
-        'schema': 1,
-        'edition_key': packet['edition_key'],
-        'number': cnum,
-        'title': ch_pkt['title'],
-        'file': mp3_name,
-        'bytes': mp3_path.stat().st_size,
-        'sha256': sha256_file(mp3_path),
-        'audio_seconds': offset,
-        'synthesis_seconds': round(synth_seconds, 3),
-        'inserted_pause_samples': inserted_samples,
-        'retried_segments': retried_segments,
-        'chunks': chunks_index,
-    }
-    tmp_meta = meta_path.with_suffix('.tmp.json')
-    tmp_meta.write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
-    tmp_meta.replace(meta_path)
-    print(f"  [ch {cnum}/{packet['total_chapters']}] {ch_pkt['title']}: {offset:.1f}s audio in {synth_seconds:.1f}s ({offset/max(0.01, synth_seconds):.2f}x RT, retries={retried_segments})", flush=True)
-    return meta, False
+    args = (full_audio, sample_rate, bitrate, packet, ch_pkt, cnum, mp3_name, mp3_path,
+            meta_path, out_dir, cover_bytes, t0, offset, inserted_samples, retried_segments, chunks_index)
+    if encode_pool is not None:
+        return encode_pool.submit(_finalize_chapter_audio, *args), False
+    return _finalize_chapter_audio(*args), False
 
 
 def _build_abs_metadata_inline(manifest, book_meta):
@@ -944,14 +980,41 @@ def process_packet(packet_path, work_root, done_root, engine, workers=4,
         )
 
     # For Qwen3, GPU parallelism comes from batched segment inference inside each chapter
-    # (one 1.7B model instance avoids duplicating 4 GB VRAM per worker).
+    # (one 1.7B model instance avoids duplicating 4 GB VRAM per worker), while CPU MP3 encoding,
+    # ID3 tagging, and SHA-256 hashing overlap asynchronously in a 2-thread background pool so
+    # the GPU immediately starts the next chapter with zero idle gap!
     effective_workers = 1 if is_qwen3 else workers
     if effective_workers <= 1 or len(chapters) <= 1:
-        for idx in range(min(limit, len(chapters))):
-            meta, resumed = _synthesize_chapter(chapters[idx], plan_chapters[idx], packet, engine, 0, bundle_dir, cover_bytes, engine_desc)
-            chapter_metas[meta['number']] = meta
-            resumed_count += int(resumed)
-            _emit_progress(meta)
+        n_run = min(limit, len(chapters))
+        if is_qwen3 and n_run > 1:
+            pending_enc = []
+            with ThreadPoolExecutor(max_workers=2) as enc_pool:
+                for idx in range(n_run):
+                    res_or_fut, resumed = _synthesize_chapter(
+                        chapters[idx], plan_chapters[idx], packet, engine, 0,
+                        bundle_dir, cover_bytes, engine_desc, encode_pool=enc_pool,
+                    )
+                    if resumed:
+                        chapter_metas[res_or_fut['number']] = res_or_fut
+                        resumed_count += 1
+                        _emit_progress(res_or_fut)
+                    else:
+                        pending_enc.append(res_or_fut)
+                    # Drain completed encoders & cap in-flight memory to at most 2 chapters
+                    while pending_enc and (pending_enc[0].done() or len(pending_enc) >= 2):
+                        meta = pending_enc.pop(0).result()
+                        chapter_metas[meta['number']] = meta
+                        _emit_progress(meta)
+                for fut in pending_enc:
+                    meta = fut.result()
+                    chapter_metas[meta['number']] = meta
+                    _emit_progress(meta)
+        else:
+            for idx in range(n_run):
+                meta, resumed = _synthesize_chapter(chapters[idx], plan_chapters[idx], packet, engine, 0, bundle_dir, cover_bytes, engine_desc)
+                chapter_metas[meta['number']] = meta
+                resumed_count += int(resumed)
+                _emit_progress(meta)
     else:
         with ThreadPoolExecutor(max_workers=effective_workers) as pool:
             futs = {

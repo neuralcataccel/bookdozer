@@ -206,7 +206,7 @@ def render(text, options, out_path, pause_seconds=0.0):
         'language': options.get('language', 'English'),
         'pause_seconds': float(pause_seconds or 0.0),
         'output_wav': str(Path(out_path)),
-        'batch_size': int(CONFIG.get('qwen3_batch_size', 2)),
+        'batch_size': int(CONFIG.get('qwen3_batch_size', 4)),
     }
     t0 = time.perf_counter()
     resp = _send_request(payload)
@@ -236,7 +236,7 @@ def render_batch(items, options, batch_size=None):
         'speaker': spec['speaker'],
         'instruct': options.get('instruct') or spec.get('instruct', ''),
         'language': options.get('language', 'English'),
-        'batch_size': int(batch_size or CONFIG.get('qwen3_batch_size', 2)),
+        'batch_size': int(batch_size or CONFIG.get('qwen3_batch_size', 4)),
     }
     resp = _send_request(payload)
     return [(float(r['audio_seconds']), float(r['synthesis_seconds'])) for r in resp['results']]

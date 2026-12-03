@@ -16,6 +16,7 @@ def db():
     con.execute('PRAGMA synchronous=NORMAL')
     con.execute('PRAGMA temp_store=MEMORY')
     con.execute('PRAGMA cache_size=-32000')
+    con.execute('PRAGMA mmap_size=268435456')
     try:
         yield con
         con.commit()
@@ -155,6 +156,10 @@ def init():
         con.execute('CREATE INDEX IF NOT EXISTS books_pubdate ON books(pubdate)')
         con.execute('CREATE INDEX IF NOT EXISTS books_series ON books(series, series_index)')
         con.execute('CREATE INDEX IF NOT EXISTS books_supported ON books(supported)')
+        con.execute('CREATE INDEX IF NOT EXISTS books_added ON books(added DESC, id DESC)')
+        con.execute('CREATE INDEX IF NOT EXISTS books_want_list ON books(want_list, priority_list)')
+        con.execute('CREATE INDEX IF NOT EXISTS jobs_book_status ON jobs(book_id, kind, status)')
+        con.execute('CREATE INDEX IF NOT EXISTS batch_jobs_book_status ON batch_jobs(book_id, status)')
         br_cols = {r[1] for r in con.execute('PRAGMA table_info(book_ratings)')}
         for col, ddl in [
             ('calibre_synced_rating', 'REAL'),
@@ -178,7 +183,10 @@ def set_meta(key, value):
         con.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', (key, str(value)))
 
 
-def public_job(row):
+_UNSET = object()
+
+
+def public_job(row, quality=_UNSET):
     if not row:
         return None
     j = dict(row)
@@ -190,10 +198,13 @@ def public_job(row):
         j['progress'] = 100
     j['preview_url'] = f"/api/jobs/{j['id']}/audio" if j['kind'] == 'preview' and j['status'] == 'ready' else None
     j['repair_audio_url']=f"/api/jobs/{j['id']}/repair-audio" if j['status']=='review' and j['options'].get('_repair') else None
-    j['can_repair']=j['kind']=='book' and j['status']=='ready' and (WORK/j['id']/'reading-plan.json').is_file()
-    j['can_check_quality']=j['kind']=='book' and j['status'] in {'ready','review'} and (WORK/j['id']/'reading-plan.json').is_file()
+    plan_exists = j['kind']=='book' and j['status'] in {'ready','review'} and (WORK/j['id']/'reading-plan.json').is_file()
+    j['can_repair'] = j['status']=='ready' and plan_exists
+    j['can_check_quality'] = plan_exists
     if j['kind']=='book':
-        with db() as con:quality=con.execute('SELECT state,report FROM quality_records WHERE parent_id=?',(j['id'],)).fetchone()
+        if quality is _UNSET:
+            with db() as con:
+                quality=con.execute('SELECT state,report FROM quality_records WHERE parent_id=?',(j['id'],)).fetchone()
         if quality:
             report=json.loads(quality['report']) if quality['report'] else {}
             j['quality']={'state':quality['state'],'checked':report.get('checked_passages',0),
@@ -209,12 +220,26 @@ def public_job(row):
 def get_job(jid, public=False):
     with db() as con:
         row = con.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
-    return public_job(row) if public else (dict(row) if row else None)
+        if not row:
+            return None
+        if not public:
+            return dict(row)
+        quality = con.execute('SELECT state,report FROM quality_records WHERE parent_id=?', (jid,)).fetchone() if row['kind'] == 'book' else None
+    return public_job(row, quality=quality)
 
 
 def jobs(limit=80):
     with db() as con:
-        return [public_job(r) for r in con.execute("SELECT * FROM jobs WHERE kind IN ('book','preview') ORDER BY created DESC LIMIT ?", (limit,))]
+        rows = con.execute("SELECT * FROM jobs WHERE kind IN ('book','preview') ORDER BY created DESC LIMIT ?", (limit,)).fetchall()
+        book_ids = [r['id'] for r in rows if r['kind'] == 'book']
+        qmap = {}
+        if book_ids:
+            ph = ','.join('?' for _ in book_ids)
+            qmap = {
+                q['parent_id']: q
+                for q in con.execute(f'SELECT parent_id, state, report FROM quality_records WHERE parent_id IN ({ph})', book_ids)
+            }
+    return [public_job(r, quality=qmap.get(r['id'])) for r in rows]
 
 
 def create_job(kind, book, options, edition_key):
