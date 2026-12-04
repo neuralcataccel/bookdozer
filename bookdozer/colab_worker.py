@@ -348,17 +348,34 @@ class Qwen3CudaEngine:
         self.lock = threading.Lock()
         self.sr = RATE
         self.compiled_subtalker = False
+        self._cp_parent = None
+        self._cp_orig = None
         has_cc = any(shutil.which(c) for c in (os.environ.get('CC') or '', 'gcc', 'cc', 'clang', 'cl') if c)
         if has_cc and device.startswith('cuda') and os.environ.get('BOOKDOZER_QWEN3_COMPILE', '1') != '0':
             try:
                 cp = getattr(getattr(getattr(self.model, 'model', None), 'talker', None), 'code_predictor', None)
                 cp_inner = getattr(cp, 'model', None)
                 if cp_inner is not None and hasattr(torch, 'compile'):
+                    try:
+                        import torch._dynamo as _dynamo
+                        _dynamo.config.suppress_errors = True
+                    except Exception:
+                        pass
+                    self._cp_parent = cp
+                    self._cp_orig = cp_inner
                     cp.model = torch.compile(cp_inner, mode='default', dynamic=True)
                     self.compiled_subtalker = True
-                    print('Enabled torch.compile(dynamic=True) on Qwen3 code_predictor', flush=True)
+                    print('Enabled torch.compile(dynamic=True, suppress_errors=True) on Qwen3 code_predictor', flush=True)
             except Exception as exc:
                 print(f'Skipping torch.compile on Qwen3 code_predictor: {exc}', flush=True)
+
+    def _disable_compile_fallback(self, exc):
+        if self.compiled_subtalker and self._cp_parent is not None and self._cp_orig is not None:
+            self._cp_parent.model = self._cp_orig
+            self.compiled_subtalker = False
+            print(f'  torch.compile hit runtime error ({type(exc).__name__}); falling back to eager CUDA', flush=True)
+            return True
+        return False
 
     @staticmethod
     def _batch_max_new_tokens(texts):
@@ -451,6 +468,13 @@ class Qwen3CudaEngine:
                     torch.cuda.empty_cache()
                     cur_bs = max(1, cur_bs // 2)
                     print(f'  CUDA OOM in batch; reducing batch_size -> {cur_bs}', flush=True)
+                elif self._disable_compile_fallback(exc):
+                    torch.cuda.empty_cache()
+                else:
+                    raise
+            except Exception as exc:
+                if self._disable_compile_fallback(exc):
+                    torch.cuda.empty_cache()
                 else:
                     raise
 

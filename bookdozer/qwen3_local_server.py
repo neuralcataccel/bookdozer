@@ -179,6 +179,11 @@ class LocalQwen3Runner:
                 cp = getattr(getattr(getattr(self.model, 'model', None), 'talker', None), 'code_predictor', None)
                 cp_inner = getattr(cp, 'model', None)
                 if cp_inner is not None and hasattr(torch, 'compile'):
+                    try:
+                        import torch._dynamo as _dynamo
+                        _dynamo.config.suppress_errors = True
+                    except Exception:
+                        pass
                     cp.model = torch.compile(cp_inner, mode='default', dynamic=True)
             except Exception:
                 pass
