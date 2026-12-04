@@ -172,7 +172,9 @@ class LocalQwen3Runner:
             )
         import shutil as _shutil
         has_cc = any(_shutil.which(c) for c in (os.environ.get('CC') or '', 'gcc', 'cc', 'clang', 'cl') if c)
-        if has_cc and os.environ.get('BOOKDOZER_QWEN3_COMPILE', '1') != '0':
+        # Opt-in on local GPUs: WSL2 Docker mounts libcuda.so.1 without an unversioned libcuda.so
+        # linker symlink, which breaks Triton/Inductor (-lcuda) and adds ~600 MB VRAM overhead.
+        if has_cc and os.environ.get('BOOKDOZER_QWEN3_COMPILE', '0') == '1':
             try:
                 cp = getattr(getattr(getattr(self.model, 'model', None), 'talker', None), 'code_predictor', None)
                 cp_inner = getattr(cp, 'model', None)
