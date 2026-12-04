@@ -431,6 +431,7 @@ class Qwen3CudaEngine:
         sr = self.sr
         cur_bs = self.batch_size
         pos = 0
+        last_hb = time.monotonic()
         while pos < len(order):
             batch_idx = order[pos:pos + cur_bs]
             batch_texts = [texts[i] for i in batch_idx]
@@ -440,6 +441,10 @@ class Qwen3CudaEngine:
                 for i, w in zip(batch_idx, wavs):
                     out[i] = w
                 pos += len(batch_idx)
+                now_t = time.monotonic()
+                if len(order) > 24 and (pos == len(order) or (now_t - last_hb) >= 30.0):
+                    print(f'BOOKDOZER_HEARTBEAT segments={pos}/{len(order)}', flush=True)
+                    last_hb = now_t
             except RuntimeError as exc:
                 if 'out of memory' in str(exc).lower() and cur_bs > 1:
                     torch.cuda.empty_cache()
@@ -923,6 +928,48 @@ def _build_abs_metadata_inline(manifest, book_meta):
     }
 
 
+MAX_QWEN3_CHAPTER_CHUNKS = 220
+
+
+def _split_oversized_chapters(chapters, plan_chapters, max_chunks=MAX_QWEN3_CHAPTER_CHUNKS):
+    """Split mega-chapters (e.g. unsplit 1-chapter EPUBs) into bounded checkpointed parts.
+
+    Prevents multi-hour uncheckpointed runs and multi-GB float32 PCM OOMs on Colab VMs.
+    Chapters at or below max_chunks pass through unchanged (renumbered only if an earlier
+    chapter was split).
+    """
+    if not chapters or max_chunks <= 0 or all(len(c.get('chunks') or []) <= max_chunks for c in chapters):
+        return chapters, plan_chapters
+    new_chs = []
+    new_plans = []
+    next_num = 1
+    for idx, ch in enumerate(chapters):
+        ch_plan = plan_chapters[idx] if idx < len(plan_chapters) else {}
+        chunks = ch.get('chunks') or []
+        if len(chunks) <= max_chunks:
+            cp = dict(ch)
+            cp['number'] = next_num
+            new_chs.append(cp)
+            new_plans.append(ch_plan)
+            next_num += 1
+            continue
+        n_parts = (len(chunks) + max_chunks - 1) // max_chunks
+        part_size = (len(chunks) + n_parts - 1) // n_parts
+        base_title = str(ch.get('title') or f'Chapter {ch.get("number", idx + 1)}').strip()
+        for pi in range(n_parts):
+            sl = chunks[pi * part_size:(pi + 1) * part_size]
+            if not sl:
+                continue
+            cp = dict(ch)
+            cp['number'] = next_num
+            cp['title'] = f'{base_title} (Part {pi + 1}/{n_parts})'
+            cp['chunks'] = sl
+            new_chs.append(cp)
+            new_plans.append(ch_plan)
+            next_num += 1
+    return new_chs, new_plans
+
+
 def process_packet(packet_path, work_root, done_root, engine, workers=4,
                    whisper_model=None, whisper_device='cuda', stop_after_chapters=None):
     """Process one packet.json.gz with atomic chapter checkpoints and optional GPU QA."""
@@ -954,6 +1001,15 @@ def process_packet(packet_path, work_root, done_root, engine, workers=4,
 
     chapters = packet['chapters']
     plan_chapters = packet['reading_plan']['chapters']
+    if is_qwen3:
+        orig_ch_count = len(chapters)
+        chapters, plan_chapters = _split_oversized_chapters(chapters, plan_chapters)
+        if len(chapters) != orig_ch_count:
+            print(
+                f'Auto-split oversized chapters: {orig_ch_count} -> {len(chapters)} parts '
+                f'(max {MAX_QWEN3_CHAPTER_CHUNKS} chunks/part)',
+                flush=True,
+            )
     limit = stop_after_chapters if stop_after_chapters is not None else len(chapters)
 
     chapter_metas = {}

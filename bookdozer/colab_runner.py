@@ -407,7 +407,7 @@ def _ensure_local_packet(job):
     raise FileNotFoundError(f"Could not locate packet.json.gz locally or on Drive for job {job['id']}")
 
 
-def _exec_remote_script(script_text, timeout=72000, on_line=None, session_name=SESSION_NAME):
+def _exec_remote_script(script_text, timeout=72000, on_line=None, session_name=SESSION_NAME, idle_timeout=900):
     cli = colab_cli_path()
     if not cli:
         raise RuntimeError('google-colab-cli is not installed.')
@@ -429,6 +429,9 @@ def _exec_remote_script(script_text, timeout=72000, on_line=None, session_name=S
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         )
         timed_out = threading.Event()
+        done_evt = threading.Event()
+        last_output = [time.monotonic()]
+        timeout_reason = [f'Colab remote script timed out after {timeout}s']
         watchdog = None
         if timeout and timeout > 0:
             def _on_timeout():
@@ -441,11 +444,48 @@ def _exec_remote_script(script_text, timeout=72000, on_line=None, session_name=S
             watchdog.daemon = True
             watchdog.start()
 
+        # Silence/idle watchdog for long-running remote executions: if a Colab VM OOMs or
+        # resets its kernel silently, `colab exec --timeout 0` can hang indefinitely with
+        # the remote kernel reporting Status: IDLE. Detect that and recycle cleanly.
+        idle_thread = None
+        if timeout and timeout > 600 and idle_timeout and idle_timeout > 0:
+            def _watch_idle():
+                poll = min(60.0, max(5.0, float(idle_timeout) / 6.0))
+                while not done_evt.wait(poll):
+                    silent = time.monotonic() - last_output[0]
+                    if silent < float(idle_timeout):
+                        continue
+                    try:
+                        st = _run_cli(['status', '-s', session_name], timeout=25)
+                        st_out = f"{st.stdout or ''}\n{st.stderr or ''}"
+                        low = st_out.lower()
+                        kernel_dead = (
+                            st.returncode != 0
+                            or 'status: idle' in low
+                            or 'not found' in low
+                            or 'no active session' in low
+                        )
+                    except Exception:
+                        kernel_dead = False
+                    if kernel_dead or silent >= float(idle_timeout) * 2.0:
+                        timeout_reason[0] = (
+                            f'Colab session {session_name} went idle/silent after {int(silent)}s — recycling'
+                        )
+                        timed_out.set()
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        return
+            idle_thread = threading.Thread(target=_watch_idle, daemon=True, name=f'colab-idle-{session_name}')
+            idle_thread.start()
+
         lines = []
         started = time.monotonic()
         assert proc.stdout is not None
         try:
             for raw in proc.stdout:
+                last_output[0] = time.monotonic()
                 line = raw.rstrip('\r\n')
                 lines.append(line)
                 if len(lines) > 200:
@@ -463,6 +503,7 @@ def _exec_remote_script(script_text, timeout=72000, on_line=None, session_name=S
                         pass
                     break
         finally:
+            done_evt.set()
             if watchdog is not None:
                 watchdog.cancel()
         if timed_out.is_set():
@@ -470,7 +511,7 @@ def _exec_remote_script(script_text, timeout=72000, on_line=None, session_name=S
                 proc.wait(timeout=5)
             except Exception:
                 pass
-            raise TimeoutError(f'Colab remote script timed out after {timeout}s')
+            raise TimeoutError(timeout_reason[0])
         rc = proc.wait(timeout=30)
         out = '\n'.join(lines)
         if rc != 0:
@@ -778,6 +819,8 @@ def _is_disconnect_error(err_text):
         'websocket',
         'broken pipe',
         'timed out',
+        'went idle',
+        'silent',
         'remote end closed',
         '502 bad gateway',
         '503 service unavailable',
@@ -1126,7 +1169,7 @@ def start_worker(gpu=DEFAULT_GPU, workers=1, max_books=0, max_hours=48.0, whispe
                             asec = float(info.get('audio_seconds') or 0.0)
                             rtf = float(info.get('realtime_factor') or 0.0)
                             ctitle = str(info.get('chapter_title') or '')
-                            _update_batch_job(jid, chapters_done=cdone, audio_seconds=asec)
+                            _update_batch_job(jid, chapters_done=cdone, chapters_total=total_c, audio_seconds=asec)
                             speed_txt = f' · {rtf:.1f}× RT' if rtf > 0 else ''
                             ch_txt = f' ({ctitle[:28]})' if ctitle else ''
                             _set_worker(

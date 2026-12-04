@@ -569,6 +569,7 @@ def run_job(job):
 def verify_pending():
     with store.db() as con:
         pending = [dict(r) for r in con.execute("SELECT * FROM jobs WHERE status='awaiting_plex' AND cancel_requested=0")]
+        pending_batch = [dict(r) for r in con.execute("SELECT * FROM batch_jobs WHERE status='awaiting_plex'")]
     for job in pending:
         try:
             if not delivery.confirm_import(job):
@@ -582,6 +583,34 @@ def verify_pending():
         except Exception as exc:
             logging.warning('Plex import check deferred for %s: %s', job['id'], type(exc).__name__)
             store.update_job(job['id'], message='Audio is safe in the output folder; waiting for the media server to reconnect.', error='Plex import could not be verified yet.')
+    for bj in pending_batch:
+        try:
+            bundle = Path(bj['drive_bundle']) if bj.get('drive_bundle') else None
+            mpath = manifest_path(bundle) if bundle and bundle.is_dir() else None
+            if not mpath or not mpath.is_file():
+                continue
+            manifest = json.loads(mpath.read_text(encoding='utf-8'))
+            rel = manifest.get('relative_folder')
+            if not rel:
+                continue
+            out_dir = Path(CONFIG['output_root']) / rel
+            if not out_dir.is_dir():
+                continue
+            confirmed = delivery.confirm_import({
+                'id': bj['id'],
+                'output_path': str(out_dir),
+                'book_id': bj.get('book_id') or 0,
+            })
+            if confirmed:
+                with store.db() as con:
+                    con.execute("UPDATE batch_jobs SET status='ready', updated=? WHERE id=? AND status='awaiting_plex'", (time.time(), bj['id']))
+                logging.info('Confirmed Plex import for Colab batch job %s (%s)', bj['id'], bj.get('title'))
+            elif time.time() - float(bj.get('updated') or 0) > 120:
+                delivery.scan(Path(rel))
+                with store.db() as con:
+                    con.execute("UPDATE batch_jobs SET updated=? WHERE id=? AND status='awaiting_plex'", (time.time(), bj['id']))
+        except Exception as exc:
+            logging.warning('Plex import check deferred for Colab batch job %s: %s', bj.get('id'), type(exc).__name__)
 
 
 def loop():

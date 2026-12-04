@@ -704,3 +704,57 @@ def test_status_and_colab_queue_differentiate_colab_and_local_completed(tmp_path
         assert q['ready_audio_seconds'] == 36000.0
         assert len(q['completed']) == 1
         assert q['completed'][0]['title'] == 'Finished Colab Book'
+
+
+def test_split_oversized_chapters_and_idle_disconnect():
+    from bookdozer import colab_worker
+
+    # Normal chapters pass through untouched
+    small_chs = [
+        {'number': 1, 'title': 'Ch 1', 'chunks': [{'index': i} for i in range(50)]},
+        {'number': 2, 'title': 'Ch 2', 'chunks': [{'index': i} for i in range(80)]},
+    ]
+    small_plans = [{'spans': [1]}, {'spans': [2]}]
+    out_c, out_p = colab_worker._split_oversized_chapters(small_chs, small_plans, max_chunks=220)
+    assert out_c is small_chs
+    assert out_p is small_plans
+
+    # Single 9,689-chunk mega-chapter (e.g. unsplit EPUB) splits into <=220-chunk checkpointed parts
+    mega = [{'number': 1, 'title': 'Behave', 'chunks': [{'index': i} for i in range(9689)]}]
+    split_c, split_p = colab_worker._split_oversized_chapters(mega, [{'spans': []}], max_chunks=220)
+    assert len(split_c) == 45
+    assert len(split_p) == 45
+    assert sum(len(c['chunks']) for c in split_c) == 9689
+    assert all(len(c['chunks']) <= 220 for c in split_c)
+    assert [c['number'] for c in split_c] == list(range(1, 46))
+    assert split_c[0]['title'] == 'Behave (Part 1/45)'
+    assert split_c[-1]['title'] == 'Behave (Part 45/45)'
+
+    # Idle/silent watchdog error is treated as a clean disconnect recycle
+    assert colab_runner._is_disconnect_error('Colab session bookdozer-3 went idle/silent after 912s — recycling') is True
+
+
+def test_verify_pending_promotes_awaiting_plex_batch_jobs(tmp_path, monkeypatch):
+    from pathlib import Path
+    from bookdozer import delivery, settings, worker
+    _seed_runner_env(tmp_path, monkeypatch)
+
+    bundle = tmp_path / 'incoming' / 'job1'
+    bundle.mkdir(parents=True)
+    rel = 'Jane Author/Test Space Novel'
+    out_dir = Path(settings.CONFIG['output_root']) / rel
+    out_dir.mkdir(parents=True)
+    (bundle / settings.MANIFEST_NAME).write_text(json.dumps({'relative_folder': rel}), encoding='utf-8')
+
+    with store.db() as con:
+        con.execute("UPDATE batch_jobs SET status='awaiting_plex', drive_bundle=? WHERE id='job1'", (str(bundle),))
+
+    seen = []
+    monkeypatch.setattr(delivery, 'confirm_import', lambda job: (seen.append(job), True)[1])
+    worker.verify_pending()
+
+    assert len(seen) == 1
+    assert seen[0]['id'] == 'job1'
+    assert Path(seen[0]['output_path']) == out_dir
+    with store.db() as con:
+        assert con.execute("SELECT status FROM batch_jobs WHERE id='job1'").fetchone()[0] == 'ready'
