@@ -19,6 +19,9 @@ RUN pip install --no-cache-dir -r requirements.lock \
     faster-whisper==1.2.1 av==16.1.0 ctranslate2==4.8.3 \
     "google-colab-cli @ git+https://github.com/googlecolab/google-colab-cli@f7a72a3abd1f1fafa7ababed1c9e693e1c2057f1"
 COPY pyproject.toml README.md LICENSE ./
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gcc libc6-dev \
+ && rm -rf /var/lib/apt/lists/*
 COPY bookdozer ./bookdozer
 COPY deploy/docker/entrypoint.sh /usr/local/bin/bookdozer-entrypoint
 RUN pip install --no-cache-dir --no-deps . \

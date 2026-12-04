@@ -724,6 +724,7 @@ class ColabRunnerStartRequest(BaseModel):
     max_hours: float = Field(default=48.0, ge=0.5, le=168.0)
     whisper_model: str = Field(default='small.en', max_length=32)
     fallback_local: bool = True
+    parallel_local: bool = True
 
 
 class ColabRunnerStopRequest(BaseModel):
@@ -795,6 +796,7 @@ def colab_runner_start(payload: ColabRunnerStartRequest):
             max_hours=payload.max_hours,
             whisper_model=payload.whisper_model,
             fallback_local=payload.fallback_local,
+            parallel_local=payload.parallel_local,
         )
         return {'started': started, **st}
     except ValueError as exc:

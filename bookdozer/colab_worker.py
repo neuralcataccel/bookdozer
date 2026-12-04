@@ -348,7 +348,8 @@ class Qwen3CudaEngine:
         self.lock = threading.Lock()
         self.sr = RATE
         self.compiled_subtalker = False
-        if device.startswith('cuda') and os.environ.get('BOOKDOZER_QWEN3_COMPILE', '1') != '0':
+        has_cc = any(shutil.which(c) for c in (os.environ.get('CC') or '', 'gcc', 'cc', 'clang', 'cl') if c)
+        if has_cc and device.startswith('cuda') and os.environ.get('BOOKDOZER_QWEN3_COMPILE', '1') != '0':
             try:
                 cp = getattr(getattr(getattr(self.model, 'model', None), 'talker', None), 'code_predictor', None)
                 cp_inner = getattr(cp, 'model', None)

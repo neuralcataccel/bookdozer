@@ -508,7 +508,8 @@ function renderColabRunner(){
     const fellBack=hwSum&&reqGpu&&!hwSum.toUpperCase().includes(reqGpu.toUpperCase());
     const hwPart=hwSum?` (${hwSum}${fellBack?` — requested ${reqGpu}`:''})`:(reqGpu?` (requesting ${reqGpu})`:'');
     const usagePart=r.usage?` · ${r.usage}`:'';
-    st.textContent=`⚡ ${act}/${reqW} Colab GPU${reqW===1?'':'s'} active${hwPart} · ${r.completed||0} delivered${r.failed?` · ${r.failed} failed`:''}${usagePart}`;
+    const localPart=r.parallel_local_active?' + Local RTX':'';
+    st.textContent=`⚡ ${act}/${reqW} Colab GPU${reqW===1?'':'s'}${localPart} active${hwPart} · ${r.completed||0} delivered${r.failed?` · ${r.failed} failed`:''}${usagePart}`;
     if(strip){
       if(workersList.length){
         strip.classList.remove('hidden');
@@ -537,6 +538,7 @@ function renderColabRunner(){
     if(gsel)gsel.disabled=true;
     if(wsel)wsel.disabled=true;
     if($('colab-fallback-local'))$('colab-fallback-local').disabled=true;
+    if($('colab-parallel-local'))$('colab-parallel-local').disabled=true;
   }else{
     sbtn.classList.add('hidden');
     lbtn.classList.remove('hidden');
@@ -545,6 +547,7 @@ function renderColabRunner(){
     if(gsel)gsel.disabled=false;
     if(wsel)wsel.disabled=isLocalMode;
     if($('colab-fallback-local'))$('colab-fallback-local').disabled=isLocalMode;
+    if($('colab-parallel-local'))$('colab-parallel-local').disabled=isLocalMode;
     if(isLocalMode){
       lbtn.disabled=qCnt===0;
       lbtn.textContent=`▶ Run locally on RTX (${qCnt} queued)`;
@@ -572,10 +575,11 @@ $('colab-launch-btn')?.addEventListener('click',async()=>{
   try{
     const workers=Number($('colab-workers-select')?.value||3);
     const fallback_local=Boolean($('colab-fallback-local')?.checked??true);
-    const res=await api('/api/colab/runner/start',{method:'POST',body:JSON.stringify({gpu,workers,max_books:0,max_hours:168.0,fallback_local})});
+    const parallel_local=Boolean($('colab-parallel-local')?.checked??true);
+    const res=await api('/api/colab/runner/start',{method:'POST',body:JSON.stringify({gpu,workers,max_books:0,max_hours:168.0,fallback_local,parallel_local})});
     state.colabRunner=res;
     renderColabRunner();
-    toast(isLocal?(res.last_message||'Moved queued books to your local RTX GPU (Qwen3-TTS 1.7B).'):`Launching ${workers} parallel Colab ${gpu} worker${workers===1?'':'s'}! Books deliver automatically${fallback_local?' (with local Qwen3-TTS fallback if quota runs out)':''}.`);
+    toast(isLocal?(res.last_message||'Moved queued books to your local RTX GPU (Qwen3-TTS 1.7B).'):`Launching ${workers} parallel Colab ${gpu} worker${workers===1?'':'s'}${parallel_local?' + Local RTX':''}! Books deliver automatically${fallback_local?' (with local Qwen3-TTS fallback if quota runs out)':''}.`);
     await poll();
   }catch(e){toast(e.message,true);btn.disabled=false;renderColabRunner();}
 });

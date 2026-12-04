@@ -170,7 +170,9 @@ class LocalQwen3Runner:
                 device_map=self.device,
                 dtype=dtype,
             )
-        if os.environ.get('BOOKDOZER_QWEN3_COMPILE', '1') != '0':
+        import shutil as _shutil
+        has_cc = any(_shutil.which(c) for c in (os.environ.get('CC') or '', 'gcc', 'cc', 'clang', 'cl') if c)
+        if has_cc and os.environ.get('BOOKDOZER_QWEN3_COMPILE', '1') != '0':
             try:
                 cp = getattr(getattr(getattr(self.model, 'model', None), 'talker', None), 'code_predictor', None)
                 cp_inner = getattr(cp, 'model', None)

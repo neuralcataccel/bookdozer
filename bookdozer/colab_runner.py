@@ -34,7 +34,7 @@ SESSION_NAME = 'bookdozer'
 ALLOWED_GPUS = ('A100', 'L4', 'T4', 'H100', 'LOCAL')
 DEFAULT_GPU = 'A100'
 MAX_WORKERS = 4
-SETUP_TIMEOUT_SEC = 300
+SETUP_TIMEOUT_SEC = 480
 MAX_SETUP_ATTEMPTS = 2
 ALLOC_COOLDOWN_SEC = 600.0
 REPROVISION_COOLDOWN_SEC = 120.0
@@ -42,6 +42,7 @@ MAX_BOOK_ATTEMPTS = 2
 MAX_CONSEC_VM_FAILURES = 6
 CU_LOW_WATERMARK = 5.0
 LOCAL_FALLBACK_META_KEY = 'colab_local_fallback'
+LOCAL_PARALLEL_META_KEY = 'colab_local_parallel'
 
 _LOCK = threading.Lock()
 _CLAIM_LOCK = threading.Lock()
@@ -156,11 +157,18 @@ env = {{
 # Forward child stdout line-by-line via Python print() so Jupyter streams BOOKDOZER_PROGRESS immediately!
 proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
 assert proc.stdout is not None
+tail = []
 for line in proc.stdout:
     print(line, end='', flush=True)
+    s = line.strip()
+    if s:
+        tail.append(s)
+        if len(tail) > 15:
+            tail = tail[-15:]
 rc = proc.wait()
 if rc != 0:
-    raise RuntimeError(f'colab_worker exited with status {{rc}}')
+    hint = ' | '.join(tail[-3:])[-220:] if tail else ''
+    raise RuntimeError(f'colab_worker exited with status {{rc}}' + (f': {{hint}}' if hint else ''))
 
 bundle_dir = done_dir / job_id
 if not (bundle_dir / 'bundle-complete.json').is_file():
@@ -532,6 +540,7 @@ def status(quick=False):
         usage=auth.get('usage', ''),
         cu_balance=_parse_cu_balance(auth.get('usage', '')),
         local_fallback_active=local_fallback_active(),
+        parallel_local_active=parallel_local_active(),
         allowed_gpus=list(ALLOWED_GPUS),
         max_workers=MAX_WORKERS,
     )
@@ -541,7 +550,7 @@ def status(quick=False):
 AUTOPILOT_META_KEY = 'colab_autopilot'
 
 
-def _save_autopilot(enabled, gpu=None, workers=None, max_hours=None, whisper_model=None, fallback_local=True):
+def _save_autopilot(enabled, gpu=None, workers=None, max_hours=None, whisper_model=None, fallback_local=True, parallel_local=True):
     try:
         payload = {'enabled': bool(enabled), 'updated': time.time()}
         if enabled:
@@ -551,6 +560,7 @@ def _save_autopilot(enabled, gpu=None, workers=None, max_hours=None, whisper_mod
                 max_hours=float(max_hours or 168.0),
                 whisper_model=str(whisper_model or 'small.en'),
                 fallback_local=bool(fallback_local),
+                parallel_local=bool(parallel_local),
             )
         store.set_meta(AUTOPILOT_META_KEY, json.dumps(payload))
     except Exception:
@@ -575,6 +585,26 @@ def set_local_fallback_active(enabled, reason=''):
         )
     except Exception:
         logging.debug('Could not persist local fallback state', exc_info=True)
+
+
+def parallel_local_active():
+    try:
+        raw = store.meta(LOCAL_PARALLEL_META_KEY)
+        if not raw:
+            return False
+        return bool(json.loads(raw).get('enabled'))
+    except Exception:
+        return False
+
+
+def set_parallel_local_active(enabled, reason=''):
+    try:
+        store.set_meta(
+            LOCAL_PARALLEL_META_KEY,
+            json.dumps({'enabled': bool(enabled), 'reason': str(reason or ''), 'updated': time.time()}),
+        )
+    except Exception:
+        logging.debug('Could not persist parallel local state', exc_info=True)
 
 
 def _parse_cu_balance(usage_text):
@@ -667,6 +697,7 @@ def fallback_queued_to_local(limit=15, wake_fn=None, reason='Colab quota exhaust
     remaining = _count_queued_jobs()
     if remaining == 0:
         set_local_fallback_active(False, reason='All queued books moved to local RTX (Qwen3-TTS 1.7B).')
+        set_parallel_local_active(False, reason='All queued books claimed.')
     if moved and wake_fn:
         wake_fn()
     logging.info(
@@ -727,8 +758,12 @@ def maybe_resume_autopilot(delay_sec=12.0):
                 max_hours=float(cfg.get('max_hours', 168.0)),
                 whisper_model=cfg.get('whisper_model', 'small.en'),
                 fallback_local=bool(cfg.get('fallback_local', True)),
+                parallel_local=bool(cfg.get('parallel_local', True)),
             )
-            logging.info('Colab autopilot resumed on boot (%s × %s)', cfg.get('gpu', 'H100'), cfg.get('workers', 3))
+            logging.info(
+                'Colab autopilot resumed on boot (%s × %s, parallel_local=%s)',
+                cfg.get('gpu', 'H100'), cfg.get('workers', 3), bool(cfg.get('parallel_local', True)),
+            )
         except Exception:
             logging.warning('Colab autopilot boot resume failed', exc_info=True)
 
@@ -740,6 +775,7 @@ def stop_worker(force=False):
     _STOP_EVENT.set()
     _save_autopilot(False)
     set_local_fallback_active(False, reason='Stopped by user.')
+    set_parallel_local_active(False, reason='Stopped by user.')
     with _LOCK:
         _STATE['stop_requested'] = True
         active_sessions = list(_STATE['workers'].keys()) or [SESSION_NAME]
@@ -828,7 +864,7 @@ def _is_disconnect_error(err_text):
     ))
 
 
-def start_worker(gpu=DEFAULT_GPU, workers=1, max_books=0, max_hours=48.0, whisper_model='small.en', fallback_local=True, runner_ops=None):
+def start_worker(gpu=DEFAULT_GPU, workers=1, max_books=0, max_hours=48.0, whisper_model='small.en', fallback_local=True, parallel_local=True, runner_ops=None):
     """Launch 1..4 parallel background Colab Ultra GPU workers (single-flight coordinator), or route to local RTX Qwen3-TTS 1.7B."""
     gpu = str(gpu or DEFAULT_GPU).upper().strip()
     if gpu not in ALLOWED_GPUS:
@@ -837,6 +873,7 @@ def start_worker(gpu=DEFAULT_GPU, workers=1, max_books=0, max_hours=48.0, whispe
     max_books = max(0, min(250, int(max_books or 0)))
     max_hours = max(0.5, min(168.0, float(max_hours or 48.0)))
     fallback_local = bool(fallback_local)
+    parallel_local = bool(parallel_local)
 
     if not _has_queued_job():
         raise ValueError('No queued Colab books found. Add books from your reading-list basket first.')
@@ -918,12 +955,25 @@ def start_worker(gpu=DEFAULT_GPU, workers=1, max_books=0, max_hours=48.0, whispe
             stop_requested=False,
             quota_exhausted=False,
             fallback_local=fallback_local,
+            parallel_local=parallel_local,
             last_message=f'Provisioning {n_workers} Colab Ultra {gpu} GPU{"s" if n_workers > 1 else ""}…',
             error=None,
         )
     set_local_fallback_active(False)
     if runner_ops is None:
-        _save_autopilot(True, gpu=gpu, workers=n_workers, max_hours=max_hours, whisper_model=whisper_model, fallback_local=fallback_local)
+        _save_autopilot(
+            True, gpu=gpu, workers=n_workers, max_hours=max_hours,
+            whisper_model=whisper_model, fallback_local=fallback_local, parallel_local=parallel_local,
+        )
+        if parallel_local:
+            from bookdozer import qwen3_local, worker as local_worker
+            if qwen3_local.available():
+                set_parallel_local_active(True, reason='Parallel Local RTX (Qwen3-TTS 1.7B)')
+                local_worker.WAKE.set()
+            else:
+                set_parallel_local_active(False, reason='Local Qwen3-TTS 1.7B unavailable')
+        else:
+            set_parallel_local_active(False, reason='Parallel local disabled')
 
     def _refresh_summary_locked():
         wmap = _STATE['workers']
@@ -1043,9 +1093,20 @@ def start_worker(gpu=DEFAULT_GPU, workers=1, max_books=0, max_hours=48.0, whispe
                                 session_created = True
                                 break
                             last_alloc_err = _clean_cli_error(getattr(res, 'stderr', '') or getattr(res, 'stdout', ''))
-                            if _is_hard_alloc_stop(last_alloc_err):
+                            if _is_quota_exhausted_error(last_alloc_err):
                                 hard_stop = True
                                 break
+                            if _is_hard_alloc_stop(last_alloc_err):
+                                # In production, 412 / concurrency cap can be per-GPU-tier or
+                                # transient while a stopped VM releases; try remaining GPU tiers
+                                # and retry after cooldown instead of permanently killing this slot.
+                                if runner_ops is not None:
+                                    hard_stop = True
+                                    break
+                                logging.warning(
+                                    'Colab %s (%s) allocation capped (%s) — trying fallback tier',
+                                    session_name, candidate_gpu, last_alloc_err[:90],
+                                )
                         except subprocess.TimeoutExpired:
                             last_alloc_err = f'{candidate_gpu} timed out (Colab pool busy)'
                             logging.warning('Colab %s (%s) allocation timed out', session_name, candidate_gpu)
@@ -1114,9 +1175,25 @@ def start_worker(gpu=DEFAULT_GPU, workers=1, max_books=0, max_hours=48.0, whispe
                     _stop_current_session()
                     consec_vm_failures += 1
                     if consec_vm_failures >= MAX_CONSEC_VM_FAILURES or _STOP_EVENT.is_set():
-                        final_reason = f'Setup failed {consec_vm_failures}×: {setup_msg[:100]}'
-                        _set_worker(session_name, phase='failed', message=final_reason)
-                        return
+                        if runner_ops is not None or _STOP_EVENT.is_set():
+                            final_reason = f'Setup failed {consec_vm_failures}×: {setup_msg[:100]}'
+                            _set_worker(session_name, phase='failed', message=final_reason)
+                            return
+                        wait_sec = min(alloc_cooldown, max(0.0, deadline - time.monotonic()))
+                        if wait_sec <= 0:
+                            final_reason = 'Reached session time cap after setup retries.'
+                            break
+                        consec_vm_failures = 0
+                        mins = max(1, int(round(wait_sec / 60.0)))
+                        logging.warning('Colab %s setup failed repeatedly — cooling down %dm before auto-retry', session_name, mins)
+                        _set_worker(
+                            session_name,
+                            gpu_name='', vram_gb=0.0, batch_size=0, realtime_factor=0.0,
+                            phase='waiting',
+                            message=f'Setup hiccups ({setup_msg[:45]}) — auto-retrying in {mins}m…',
+                        )
+                        _STOP_EVENT.wait(wait_sec)
+                        continue
                     _set_worker(
                         session_name,
                         gpu_name='', vram_gb=0.0, batch_size=0, realtime_factor=0.0,
@@ -1271,9 +1348,20 @@ def start_worker(gpu=DEFAULT_GPU, workers=1, max_books=0, max_hours=48.0, whispe
                 if need_reprovision and not _STOP_EVENT.is_set():
                     _stop_current_session()
                     if consec_vm_failures >= MAX_CONSEC_VM_FAILURES:
-                        final_reason = f'Stopped after {consec_vm_failures} VM disconnects/recycles.'
-                        _set_worker(session_name, phase='failed', message=final_reason)
-                        return
+                        if runner_ops is not None:
+                            final_reason = f'Stopped after {consec_vm_failures} VM disconnects/recycles.'
+                            _set_worker(session_name, phase='failed', message=final_reason)
+                            return
+                        wait_sec = min(alloc_cooldown, max(0.0, deadline - time.monotonic()))
+                        if wait_sec <= 0:
+                            final_reason = 'Reached session time cap after VM recycles.'
+                            break
+                        consec_vm_failures = 0
+                        mins = max(1, int(round(wait_sec / 60.0)))
+                        logging.warning('Colab %s hit repeated VM recycles — cooling down %dm before auto-retry', session_name, mins)
+                        _set_worker(session_name, phase='waiting', message=f'Colab unstable — cooling down {mins}m before auto-retry…')
+                        _STOP_EVENT.wait(wait_sec)
+                        continue
                     wait_sec = min(reprov_cooldown, max(0.0, deadline - time.monotonic()))
                     if wait_sec > 0:
                         mins = max(1, int(round(wait_sec / 60.0)))
@@ -1295,6 +1383,7 @@ def start_worker(gpu=DEFAULT_GPU, workers=1, max_books=0, max_hours=48.0, whispe
             with _LOCK:
                 cur_phase = _STATE['workers'].get(session_name, {}).get('phase')
             end_phase = 'failed' if cur_phase == 'failed' else 'stopped'
+            logging.warning('Colab worker %s exiting (%s): %s', session_name, end_phase, final_reason or 'Stopped')
             _set_worker(session_name, phase=end_phase, job_id=None, title='', message=final_reason or 'Stopped')
 
     def _coordinator():

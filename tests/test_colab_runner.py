@@ -758,3 +758,20 @@ def test_verify_pending_promotes_awaiting_plex_batch_jobs(tmp_path, monkeypatch)
     assert Path(seen[0]['output_path']) == out_dir
     with store.db() as con:
         assert con.execute("SELECT status FROM batch_jobs WHERE id='job1'").fetchone()[0] == 'ready'
+
+
+def test_parallel_local_mode_and_remote_traceback_preservation(tmp_path, monkeypatch):
+    _seed_runner_env(tmp_path, monkeypatch)
+    assert colab_runner.parallel_local_active() is False
+    colab_runner.set_parallel_local_active(True, reason='All 4 processors')
+    assert colab_runner.parallel_local_active() is True
+    assert colab_runner.status(quick=True)['parallel_local_active'] is True
+
+    # Remote script includes stderr/stdout tail hint on non-zero colab_worker exit
+    script = colab_runner._remote_run_one_script('job1')
+    assert "hint = ' | '.join(tail[-3:])" in script
+    assert 'colab_worker exited with status' in script
+
+    # Stopping clears parallel_local_active cleanly
+    colab_runner.stop_worker(force=False)
+    assert colab_runner.parallel_local_active() is False

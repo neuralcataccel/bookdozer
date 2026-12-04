@@ -629,6 +629,10 @@ def loop():
                 fb = colab_runner.fallback_queued_to_local(limit=5, reason='Local RTX auto-feed')
                 if fb.get('moved', 0) > 0:
                     continue
+            elif colab_runner.parallel_local_active():
+                fb = colab_runner.fallback_queued_to_local(limit=1, reason='Parallel Local RTX (Qwen3-TTS 1.7B)')
+                if fb.get('moved', 0) > 0:
+                    continue
             if time.time() - last_sync > 3600:
                 catalogue.sync()
                 last_sync = time.time()
