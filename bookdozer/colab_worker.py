@@ -674,9 +674,11 @@ def run_whisper_qa(bundle_dir, manifest, packet, whisper_model='small.en', max_s
     candidates = []
     for ci, (ch_pkt, ch_idx) in enumerate(zip(packet['chapters'], manifest['render_index']['chapters'])):
         track_file = bundle_dir / ch_idx['file']
-        eligible = [(ti, c, ch_idx['chunks'][ti]) for ti, c in enumerate(ch_pkt['chunks']) if len(_words(c['spoken_text'])) >= 12]
-        if not eligible and ch_pkt['chunks']:
-            eligible = [(0, ch_pkt['chunks'][0], ch_idx['chunks'][0])]
+        idx_chunks = ch_idx.get('chunks') or []
+        n_avail = min(len(ch_pkt.get('chunks') or []), len(idx_chunks))
+        eligible = [(ti, ch_pkt['chunks'][ti], idx_chunks[ti]) for ti in range(n_avail) if len(_words(ch_pkt['chunks'][ti]['spoken_text'])) >= 12]
+        if not eligible and n_avail > 0:
+            eligible = [(0, ch_pkt['chunks'][0], idx_chunks[0])]
         if eligible:
             ti, chunk_pkt, timing = eligible[len(eligible) // 2]
             candidates.append({'chapter': ci, 'chunk': ti, 'title': ch_pkt['title'],
@@ -1006,6 +1008,7 @@ def process_packet(packet_path, work_root, done_root, engine, workers=4,
         orig_ch_count = len(chapters)
         chapters, plan_chapters = _split_oversized_chapters(chapters, plan_chapters)
         if len(chapters) != orig_ch_count:
+            packet['chapters'] = chapters
             print(
                 f'Auto-split oversized chapters: {orig_ch_count} -> {len(chapters)} parts '
                 f'(max {MAX_QWEN3_CHAPTER_CHUNKS} chunks/part)',
@@ -1140,28 +1143,41 @@ def process_packet(packet_path, work_root, done_root, engine, workers=4,
     if packet['options'].get('_pause_policy'):
         manifest['contextual_pauses'] = packet['options']['_pause_policy']
 
-    # Optional M4B packaging
-    m4b_name = None
-    if packet['options'].get('build_m4b'):
-        try:
-            from bookdozer import abs_metadata
-            m4b_name = f"{safe_name(packet['album_title'], 120)}.m4b"
-            abs_metadata.build_m4b(bundle_dir, manifest, bundle_dir / 'cover.jpg' if cover_bytes else None,
-                                   bundle_dir / m4b_name, book=book_meta)
-            manifest['m4b_file'] = m4b_name
-            manifest['m4b_sha256'] = sha256_file(bundle_dir / m4b_name)
-        except Exception as exc:
-            manifest['m4b_error'] = str(exc)[:300]
+    # Emit periodic heartbeats during M4B packaging & Whisper QA so colab_runner's
+    # idle watchdog never mistakes long CPU packaging on 30+ hour books for a dead kernel.
+    pkg_done = threading.Event()
+    def _pkg_heartbeat():
+        while not pkg_done.wait(60.0):
+            print(f'BOOKDOZER_HEARTBEAT stage=packaging job_id={job_id}', flush=True)
+    threading.Thread(target=_pkg_heartbeat, daemon=True).start()
+    try:
+        # Optional M4B packaging
+        m4b_name = None
+        if packet['options'].get('build_m4b'):
+            try:
+                from bookdozer import abs_metadata
+                m4b_name = f"{safe_name(packet['album_title'], 120)}.m4b"
+                abs_metadata.build_m4b(bundle_dir, manifest, bundle_dir / 'cover.jpg' if cover_bytes else None,
+                                       bundle_dir / m4b_name, book=book_meta)
+                manifest['m4b_file'] = m4b_name
+                manifest['m4b_sha256'] = sha256_file(bundle_dir / m4b_name)
+            except Exception as exc:
+                manifest['m4b_error'] = str(exc)[:300]
 
-    (bundle_dir / 'bookdozer.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
-    (bundle_dir / 'reading-plan.json').write_text(json.dumps(packet['reading_plan'], ensure_ascii=False), encoding='utf-8')
-    abs_meta = _build_abs_metadata_inline(manifest, book_meta)
-    (bundle_dir / 'metadata.json').write_text(json.dumps(abs_meta, ensure_ascii=False, indent=2), encoding='utf-8')
+        (bundle_dir / 'bookdozer.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
+        (bundle_dir / 'reading-plan.json').write_text(json.dumps(packet['reading_plan'], ensure_ascii=False), encoding='utf-8')
+        abs_meta = _build_abs_metadata_inline(manifest, book_meta)
+        (bundle_dir / 'metadata.json').write_text(json.dumps(abs_meta, ensure_ascii=False, indent=2), encoding='utf-8')
 
-    qa_report = {'state': 'skipped', 'checked_passages': 0, 'flagged_passages': 0}
-    if whisper_model:
-        qa_report = run_whisper_qa(bundle_dir, manifest, packet, whisper_model=whisper_model, device=whisper_device)
-    (bundle_dir / 'qa-report.json').write_text(json.dumps(qa_report, ensure_ascii=False, indent=2), encoding='utf-8')
+        qa_report = {'state': 'skipped', 'checked_passages': 0, 'flagged_passages': 0}
+        if whisper_model:
+            try:
+                qa_report = run_whisper_qa(bundle_dir, manifest, packet, whisper_model=whisper_model, device=whisper_device)
+            except Exception as exc:
+                qa_report = {'state': 'error', 'error': f'{type(exc).__name__}: {exc}'[:300], 'checked_passages': 0, 'flagged_passages': 0}
+        (bundle_dir / 'qa-report.json').write_text(json.dumps(qa_report, ensure_ascii=False, indent=2), encoding='utf-8')
+    finally:
+        pkg_done.set()
 
     wall_seconds = round(time.perf_counter() - started, 2)
     bundle_complete = {

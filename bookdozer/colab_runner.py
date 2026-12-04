@@ -475,7 +475,7 @@ def _exec_remote_script(script_text, timeout=72000, on_line=None, session_name=S
                         )
                     except Exception:
                         kernel_dead = False
-                    if kernel_dead or silent >= float(idle_timeout) * 2.0:
+                    if kernel_dead or silent >= float(idle_timeout) * 4.0:
                         timeout_reason[0] = (
                             f'Colab session {session_name} went idle/silent after {int(silent)}s — recycling'
                         )
