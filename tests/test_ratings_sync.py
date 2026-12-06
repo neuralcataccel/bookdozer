@@ -202,11 +202,12 @@ def test_sync_plex_ratings_and_confirm_import(tmp_path, monkeypatch):
             self.summaries.append(text)
             self.summary = text
 
-    album = FakeAlbum('Project Hail Mary', summary='Great sci-fi.')
+    album = FakeAlbum('Project Hail Mary [TTS]', summary='Great sci-fi.')
+    commercial = FakeAlbum('Project Hail Mary', summary='Commercial Audible edition.')
 
     class FakeSection:
         def albums(self):
-            return [album]
+            return [album, commercial]
 
     class FakeServer:
         class _Lib:
@@ -221,6 +222,7 @@ def test_sync_plex_ratings_and_confirm_import(tmp_path, monkeypatch):
     assert r1['updated'] == 1
     assert album.rated_to == [8.8]
     assert 'Community rating: 4.40★ (512 ratings · Open Library)' in album.summary
+    assert commercial.rated_to == [] and commercial.summaries == []
 
     # Second pass skips unchanged album
     r2 = ratings_sync.sync_plex_ratings(server=FakeServer())

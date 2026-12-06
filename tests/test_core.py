@@ -138,7 +138,7 @@ def test_never_marks_ready_until_all_chapters_are_in_plex(isolated_store, monkey
     connect.return_value = server
     assert plex_delivery.confirm_import(store.get_job(j['id']))
     assert store.get_job(j['id'])['status'] == 'ready'
-    server.fetchItem.return_value.editTitle.assert_called_once_with('A Book')
+    server.fetchItem.return_value.editTitle.assert_called_once_with('A Book [TTS]')
 
 
 def test_web_rejects_cross_site_and_untrusted_hosts(isolated_store, monkeypatch):

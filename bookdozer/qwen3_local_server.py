@@ -147,6 +147,12 @@ class LocalQwen3Runner:
         from qwen_tts import Qwen3TTSModel
         if not torch.cuda.is_available():
             raise RuntimeError('CUDA GPU is not available in qwen3-env.')
+        try:
+            frac = float(os.environ.get('BOOKDOZER_QWEN3_VRAM_FRACTION', '0.48') or 0)
+            if 0.05 < frac < 1.0:
+                torch.cuda.set_per_process_memory_fraction(frac, 0)
+        except Exception:
+            pass
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         try:
@@ -370,6 +376,8 @@ class LocalQwen3Runner:
             share = (r['audio_seconds'] / total_audio) if total_audio > 0 else (1.0 / len(results))
             r['synthesis_seconds'] = elapsed * share
         vram_mb = round(torch.cuda.memory_allocated() / (1024 * 1024), 1) if torch.cuda.is_available() else 0.0
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         return {
             'ok': True,
             'results': results,

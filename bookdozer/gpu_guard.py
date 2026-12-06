@@ -29,10 +29,38 @@ def _spec():
     return spec if isinstance(spec, dict) else {'type': str(spec)}
 
 
+def _frigate_stats_ok(stats, spec):
+    skipped = sum(float(c.get('skipped_fps', 0)) for c in stats.get('cameras', {}).values())
+    if skipped > float(spec.get('max_skipped_fps', 2)):
+        return False
+    max_inf = spec.get('max_inference_ms', 150)
+    if max_inf is not None and float(max_inf) > 0:
+        for det in (stats.get('detectors') or {}).values():
+            if isinstance(det, dict) and float(det.get('inference_speed', 0) or 0) > float(max_inf):
+                return False
+    return True
+
+
+def _strata_idle(spec):
+    url = spec.get('strata_health_url')
+    if not url:
+        return True
+    import json
+    import urllib.request
+    try:
+        with urllib.request.urlopen(url, timeout=2) as response:
+            data = json.load(response)
+        return str(data.get('status', 'sleeping')).lower() == 'sleeping'
+    except Exception:
+        return True
+
+
 def _probe(spec):
     kind = spec.get('type', 'none')
     if kind == 'none':
-        return True
+        return _strata_idle(spec)
+    if not _strata_idle(spec):
+        return False
     if kind == 'frigate':
         result = subprocess.run(['docker', 'exec', spec.get('container', 'frigate'), 'python3', '-c', FRIGATE_PROBE],
                                 capture_output=True, text=True, timeout=6, creationflags=NO_WINDOW)
@@ -42,8 +70,7 @@ def _probe(spec):
         import urllib.request
         with urllib.request.urlopen(spec.get('url', 'http://frigate:5000/api/stats'), timeout=4) as response:
             stats = json.load(response)
-        skipped = sum(float(c.get('skipped_fps', 0)) for c in stats.get('cameras', {}).values())
-        return skipped <= float(spec.get('max_skipped_fps', 2))
+        return _frigate_stats_ok(stats, spec)
     if kind == 'command':
         return subprocess.run(spec['command'], capture_output=True, timeout=10, creationflags=NO_WINDOW).returncode == 0
     raise ValueError(f'Unknown gpu_guard type: {kind}')

@@ -98,8 +98,8 @@ def test_clean_title_option_removes_plex_clutter_for_canonical_editions():
     job = {'title': 'Dune', 'author': 'Frank Herbert', 'edition_key': 'abcdef1234567890'}
     clean_opts = {'voice': 'am_eric', 'style': 'natural', 'pace': 1.0, 'clean_title': True}
     album, rel = worker.output_names(job, clean_opts)
-    assert album == 'Dune'
-    assert rel == Path('Frank Herbert') / 'Dune'
+    assert album == 'Dune [TTS]'
+    assert rel == Path('Frank Herbert') / 'Dune [TTS]'
 
     # Repairs and legacy editions without clean_title keep distinct suffixes.
     legacy_album, _ = worker.output_names(job, {'voice': 'am_eric', 'style': 'natural', 'pace': 1.0})
@@ -141,7 +141,8 @@ def test_abs_metadata_and_staging_verification(tmp_path):
     }
     meta_path = tmp_path / 'metadata.json'
     meta = abs_metadata.write_abs_metadata(meta_path, manifest, book=book)
-    assert meta['title'] == 'The Name of the Wind'
+    assert meta['title'] == 'The Name of the Wind [TTS]'
+    assert 'TTS' in meta['tags'] and 'Bookdozer' in meta['tags']
     assert meta['subtitle'] == 'The Kingkiller Chronicle'
     assert meta['authors'] == ['Patrick Rothfuss']
     assert meta['series'] == ['The Kingkiller Chronicle #1']
@@ -195,3 +196,32 @@ def test_build_m4b_produces_valid_chaptered_file(tmp_path):
     import mutagen
     info = mutagen.File(m4b)
     assert info is not None and info.info.length == pytest.approx(2.0, abs=0.3)
+
+
+def test_tts_consolidation_helpers_and_owned_audio_skip(tmp_path):
+    from bookdozer import catalog_rank
+    from bookdozer.settings import normalize_author, ensure_tts_title
+
+    assert normalize_author('Yancey| Rick') == 'Rick Yancey'
+    assert normalize_author('Kahneman| Daniel') == 'Daniel Kahneman'
+    assert normalize_author('Mortimer J. Adler| Charles Van Doren') == 'Mortimer J. Adler & Charles Van Doren'
+    assert ensure_tts_title('Elon Musk') == 'Elon Musk [TTS]'
+    assert ensure_tts_title('Elon Musk [TTS]') == 'Elon Musk [TTS]'
+
+    # Consolidated library with both human-narrated and TTS versions side-by-side
+    human = tmp_path / 'Walter Isaacson' / 'Elon Musk'
+    human.mkdir(parents=True)
+    (human / 'Elon Musk.mp3').write_bytes(b'audio')
+
+    tts_same_author = tmp_path / 'Walter Isaacson' / 'Elon Musk [TTS]'
+    tts_same_author.mkdir(parents=True)
+    (tts_same_author / 'bookdozer.json').write_text('{}', encoding='utf-8')
+
+    tts_only_author = tmp_path / 'Ali Almossawi' / 'Bad Arguments [TTS]'
+    tts_only_author.mkdir(parents=True)
+    (tts_only_author / 'bookdozer.json').write_text('{}', encoding='utf-8')
+
+    tokens = catalog_rank.scan_existing_audiobooks(tmp_path)
+    assert 'elon musk' in tokens
+    assert 'bad arguments' not in tokens
+    assert 'ali almossawi' not in tokens

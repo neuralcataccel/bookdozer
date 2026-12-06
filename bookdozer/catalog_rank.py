@@ -210,8 +210,23 @@ def _check_metadata_quarantine(book, best_fmt, tags):
     return None
 
 
+def _is_tts_folder(path):
+    if re.search(r'\[tts\]\s*$', path.name, re.IGNORECASE):
+        return True
+    if path.is_dir():
+        try:
+            return (path / 'bookdozer.json').is_file() or (path / 'booksmith.json').is_file()
+        except OSError:
+            return False
+    return False
+
+
 def scan_existing_audiobooks(nas_audiobooks_root=None):
-    """Read-only scan of an existing audiobook folder (config `owned_audio_root`) to flag already-owned titles."""
+    """Read-only scan of an existing audiobook folder (config `owned_audio_root`) to flag already-owned commercial titles.
+
+    Skips Bookdozer TTS folders (containing bookdozer.json/booksmith.json or ending in [TTS]) so a
+    consolidated audiobook library cleanly distinguishes commercially owned audio from TTS narrations.
+    """
     configured = nas_audiobooks_root or CONFIG.get('owned_audio_root')
     if not configured:
         return {}
@@ -221,19 +236,29 @@ def scan_existing_audiobooks(nas_audiobooks_root=None):
         return owned_tokens
     try:
         for entry in root.iterdir():
-            name = entry.name
-            norm = canonical_title(name)
-            if norm and len(norm) >= 4:
-                owned_tokens.add(norm)
+            if _is_tts_folder(entry):
+                continue
             if entry.is_dir():
+                non_tts_found = False
                 try:
                     for sub in entry.iterdir():
+                        if _is_tts_folder(sub):
+                            continue
                         if sub.is_dir() or sub.suffix.lower() in {'.m4b', '.mp3'}:
+                            non_tts_found = True
                             sub_norm = canonical_title(sub.stem if sub.is_file() else sub.name)
                             if sub_norm and len(sub_norm) >= 4:
                                 owned_tokens.add(sub_norm)
                 except OSError:
                     pass
+                if non_tts_found:
+                    norm = canonical_title(entry.name)
+                    if norm and len(norm) >= 4:
+                        owned_tokens.add(norm)
+            elif entry.suffix.lower() in {'.m4b', '.mp3'}:
+                norm = canonical_title(entry.stem)
+                if norm and len(norm) >= 4:
+                    owned_tokens.add(norm)
     except OSError:
         pass
     return owned_tokens

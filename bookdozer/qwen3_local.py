@@ -133,12 +133,18 @@ def _ensure_process():
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / 'qwen3-local.log'
     log_fh = log_path.open('a', encoding='utf-8')
+    env = os.environ.copy()
+    env.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True,max_split_size_mb:128')
+    vram_frac = CONFIG.get('qwen3_vram_fraction', 0.48)
+    if vram_frac is not None:
+        env['BOOKDOZER_QWEN3_VRAM_FRACTION'] = str(vram_frac)
     try:
         proc = subprocess.Popen(
             [str(py), str(server_script), str(voices_dir()), str(hf_cache_dir())],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=log_fh,
+            env=env,
             text=True,
             encoding='utf-8',
             bufsize=1,
@@ -193,6 +199,7 @@ def _send_request(payload):
 def render(text, options, out_path, pause_seconds=0.0):
     """Render one text chunk to `out_path` (24 kHz PCM-16 WAV) using the local CUDA GPU."""
     if CONFIG.get('qwen3_check_gpu_guard', CONFIG.get('qwen3_check_frigate', True)) and not gpu_guard.available():
+        shutdown()
         raise Qwen3Unavailable('Waiting for camera/GPU headroom; completed audio is retained.')
 
     spec = voice_casting.qwen3_voice_spec(options.get('voice'))
@@ -206,7 +213,7 @@ def render(text, options, out_path, pause_seconds=0.0):
         'language': options.get('language', 'English'),
         'pause_seconds': float(pause_seconds or 0.0),
         'output_wav': str(Path(out_path)),
-        'batch_size': int(CONFIG.get('qwen3_batch_size', 4)),
+        'batch_size': int(CONFIG.get('qwen3_batch_size', 2)),
     }
     t0 = time.perf_counter()
     resp = _send_request(payload)
@@ -218,6 +225,7 @@ def render_batch(items, options, batch_size=None):
     if not items:
         return []
     if CONFIG.get('qwen3_check_gpu_guard', CONFIG.get('qwen3_check_frigate', True)) and not gpu_guard.available():
+        shutdown()
         raise Qwen3Unavailable('Waiting for camera/GPU headroom; completed audio is retained.')
 
     spec = voice_casting.qwen3_voice_spec(options.get('voice'))
@@ -236,7 +244,7 @@ def render_batch(items, options, batch_size=None):
         'speaker': spec['speaker'],
         'instruct': options.get('instruct') or spec.get('instruct', ''),
         'language': options.get('language', 'English'),
-        'batch_size': int(batch_size or CONFIG.get('qwen3_batch_size', 4)),
+        'batch_size': int(batch_size or CONFIG.get('qwen3_batch_size', 2)),
     }
     resp = _send_request(payload)
     return [(float(r['audio_seconds']), float(r['synthesis_seconds'])) for r in resp['results']]

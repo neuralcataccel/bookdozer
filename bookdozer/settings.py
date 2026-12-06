@@ -234,9 +234,44 @@ def contained(root, relative):
     return result
 
 
+def normalize_author(author):
+    """Normalize Calibre-style 'Last| First' author strings into clean display names."""
+    import re
+    text = str(author or '').strip()
+    if not text:
+        return 'Unknown'
+    if '|' in text:
+        parts = [p.strip() for p in text.split('|') if p.strip()]
+        if len(parts) == 2 and len(parts[0].split()) == 1:
+            text = f'{parts[1]} {parts[0]}'
+        else:
+            text = ' & '.join(parts)
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text or 'Unknown'
+
+
+def ensure_tts_title(title):
+    """Ensure a TTS audiobook title/folder carries a trailing [TTS] marker (idempotent)."""
+    import re
+    text = str(title or '').strip() or 'Untitled'
+    if re.search(r'\[tts\]\s*$', text, re.IGNORECASE):
+        return text
+    return f'{text} [TTS]'
+
+
 def safe_name(text, limit=95):
     import re
-    clean = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', text).strip(' .')[:limit].strip(' .')
+    full = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', str(text or '')).strip(' .')
+    if len(full) > limit:
+        m = re.search(r'(\s*\[tts\])$', full, re.IGNORECASE)
+        if m and len(m.group(1)) < limit:
+            suffix = m.group(1)
+            body = full[:m.start()].rstrip(' .')
+            clean = body[:max(1, limit - len(suffix))].rstrip(' .') + suffix
+        else:
+            clean = full[:limit].strip(' .')
+    else:
+        clean = full
     if not clean:
         return 'Untitled'
     if clean.split('.')[0].upper() in {'CON', 'PRN', 'AUX', 'NUL', *(f'COM{i}' for i in range(1, 10)), *(f'LPT{i}' for i in range(1, 10))}:

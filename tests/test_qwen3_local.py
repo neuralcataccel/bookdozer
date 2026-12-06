@@ -169,3 +169,28 @@ def test_qwen3_requests_are_ascii_safe_on_the_wire(monkeypatch):
     monkeypatch.setattr(qwen3_local, '_schedule_idle_shutdown', lambda: None)
     qwen3_local._send_request({'text': '“Hello,” he said — it’s late.'})
     assert sent and sent[0].isascii() and json.loads(sent[0])['text'].startswith('\u201cHello')
+
+
+def test_gpu_guard_rejects_slow_frigate_detector_and_unloads_qwen3(monkeypatch):
+    from bookdozer import gpu_guard
+
+    slow_stats = {
+        'cameras': {'Camera_16': {'skipped_fps': 0.0}},
+        'detectors': {'onnx': {'inference_speed': 1152.7}},
+    }
+    healthy_stats = {
+        'cameras': {'Camera_16': {'skipped_fps': 0.0}},
+        'detectors': {'onnx': {'inference_speed': 10.4}},
+    }
+    assert not gpu_guard._frigate_stats_ok(slow_stats, {'max_skipped_fps': 2, 'max_inference_ms': 150})
+    assert gpu_guard._frigate_stats_ok(healthy_stats, {'max_skipped_fps': 2, 'max_inference_ms': 150})
+
+    shutdown_called = []
+    monkeypatch.setattr(gpu_guard, 'available', lambda: False)
+    monkeypatch.setattr(qwen3_local, 'shutdown', lambda: shutdown_called.append(True))
+    try:
+        qwen3_local.render_batch([{'text': 'Hi', 'output_wav': 'a.wav'}], {'voice': 'qwen3-baritone-warm'})
+        assert False, 'Expected Qwen3Unavailable'
+    except qwen3_local.Qwen3Unavailable:
+        pass
+    assert shutdown_called == [True]

@@ -83,9 +83,54 @@ def plex_path(relative):
     return path.replace('/', '\\') if _windows_paths() else path
 
 
+def _tracks_from_container(container, prefix):
+    rows = []
+    for track in list(container):
+        if track.get('type') != 'track':
+            continue
+        for part in track.findall('./Media/Part'):
+            path = part.get('file', '')
+            if normalized(path).startswith(prefix):
+                if not track.get('ratingKey') or not track.get('parentRatingKey'):
+                    raise RuntimeError('Plex returned an incomplete track identity.')
+                rows.append((track.get('ratingKey'), track.get('parentRatingKey'), path))
+    return rows
+
+
+def _fast_indexed_tracks(folder, server):
+    """Fast-path lookup on large libraries via recentlyAdded albums before falling back to full scan."""
+    try:
+        from plexapi.server import PlexServer
+        if not isinstance(server, PlexServer):
+            return None
+    except Exception:
+        return None
+    prefix = normalized(folder) + _sep(folder)
+    sec_id = CONFIG['plex_section']
+    try:
+        recent = server.query(f"/library/sections/{sec_id}/recentlyAdded?type=9&X-Plex-Container-Start=0&X-Plex-Container-Size=60")
+        rows = []
+        for album_el in list(recent):
+            akey = album_el.get('ratingKey')
+            if not akey:
+                continue
+            children = server.query(f"/library/metadata/{akey}/children")
+            found = _tracks_from_container(children, prefix)
+            if found:
+                rows.extend(found)
+        if rows:
+            return rows
+    except Exception:
+        logging.debug('Fast recentlyAdded Plex lookup failed; falling back to full scan', exc_info=True)
+    return None
+
+
 def indexed_tracks(folder, server=None, page_size=250):
     """Find exact media-part paths through Plex's paginated, section-scoped API."""
     server = server or connect()
+    fast = _fast_indexed_tracks(folder, server)
+    if fast:
+        return fast
     prefix = normalized(folder) + _sep(folder)
     rows, start = [], 0
     while True:
@@ -124,6 +169,40 @@ def scan(relative):
     server.library.sectionByID(CONFIG['plex_section']).update(path=plex_path(relative))
 
 
+def apply_tts_metadata(album, manifest):
+    """Apply and lock Bookdozer TTS title, labels, collection, genre, and Audnexus narrator Style on Plex."""
+    from bookdozer import abs_metadata
+    from bookdozer.settings import ensure_tts_title
+    album_title = ensure_tts_title(manifest.get('album_title') or manifest.get('title') or getattr(album, 'title', ''))
+    album.editTitle(album_title)
+    if hasattr(album, 'addLabel'):
+        try:
+            album.addLabel(['TTS', 'Bookdozer'], locked=True)
+        except Exception:
+            logging.warning('Could not set Plex TTS labels on %s', getattr(album, 'ratingKey', '?'), exc_info=True)
+    if hasattr(album, 'addCollection'):
+        try:
+            album.addCollection(['TTS Generated'], locked=True)
+        except Exception:
+            logging.warning('Could not set Plex TTS collection on %s', getattr(album, 'ratingKey', '?'), exc_info=True)
+    if hasattr(album, 'addGenre'):
+        try:
+            album.addGenre(['TTS'], locked=True)
+        except Exception:
+            logging.warning('Could not set Plex TTS genre on %s', getattr(album, 'ratingKey', '?'), exc_info=True)
+    if hasattr(album, 'addStyle'):
+        try:
+            narrator_style = abs_metadata.narrator_display(manifest, short=True)
+            raw_styles = getattr(album, 'styles', None)
+            existing_styles = [getattr(s, 'tag', str(s)) for s in raw_styles] if isinstance(raw_styles, (list, tuple)) else []
+            stale = [s for s in existing_styles if s != narrator_style]
+            if stale and hasattr(album, 'removeStyle'):
+                album.removeStyle(stale, locked=True)
+            album.addStyle([narrator_style], locked=True)
+        except Exception:
+            logging.warning('Could not set Plex narrator Style on %s', getattr(album, 'ratingKey', '?'), exc_info=True)
+
+
 def confirm_import(job):
     output = Path(job['output_path'])
     manifest = json.loads(manifest_path(output).read_text(encoding='utf-8'))
@@ -143,7 +222,7 @@ def confirm_import(job):
     album_id = next(iter(album_ids))
     album = server.fetchItem(int(album_id))
     # Only edit the newly generated album. Leave existing narration and library preferences alone.
-    album.editTitle(manifest['album_title'])
+    apply_tts_metadata(album, manifest)
     summary = manifest['summary']
     rating_5 = None
     try:

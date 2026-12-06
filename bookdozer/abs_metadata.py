@@ -31,10 +31,24 @@ def _voice_display_name(voice_id):
         return vid.split('_', 1)[-1].title()
 
 
+def narrator_display(manifest, short=False):
+    """Consistent Bookdozer TTS narrator string for ABS, ID3 TCOM, and Plex Style."""
+    options = (manifest or {}).get('options') or {}
+    engine_str = str((manifest or {}).get('engine') or options.get('tts_engine') or '').lower()
+    is_qwen3 = 'qwen3' in engine_str or str(options.get('voice', '')).startswith(('qwen3:', 'qwen3-'))
+    voice_id = options.get('voice_ref_id') or options.get('voice') or options.get('speaker') or ('qwen3-baritone-warm' if is_qwen3 else 'am_michael')
+    voice_name = _voice_display_name(voice_id)
+    if short:
+        return f'Bookdozer · {voice_name} (TTS)'
+    return f'Bookdozer · {voice_name} (Qwen3-TTS 1.7B)' if is_qwen3 else f'Bookdozer · {voice_name} (Kokoro AI)'
+
+
 def _split_authors(author_text):
+    from bookdozer.settings import normalize_author
     if not author_text:
         return ['Unknown']
-    parts = [p.strip() for p in re.split(r'\s*(?:&|;|\band\b)\s*', str(author_text)) if p.strip()]
+    cleaned = normalize_author(author_text)
+    parts = [p.strip() for p in re.split(r'\s*(?:&|;|\band\b)\s*', cleaned) if p.strip()]
     return parts or ['Unknown']
 
 
@@ -102,6 +116,11 @@ def build_abs_metadata(manifest, book=None):
         except ValueError:
             tags = [t.strip() for t in tags.split(',') if t.strip()]
     tags = [str(t).strip() for t in tags if str(t).strip()]
+    seen_lower = {t.lower() for t in tags}
+    for required_tag in ('Bookdozer', 'TTS'):
+        if required_tag.lower() not in seen_lower:
+            tags.insert(0, required_tag)
+            seen_lower.add(required_tag.lower())
 
     identifiers = book.get('identifiers') or {}
     if isinstance(identifiers, str):
@@ -113,12 +132,16 @@ def build_abs_metadata(manifest, book=None):
     isbn = identifiers.get('isbn') or identifiers.get('isbn13') or identifiers.get('isbn10')
     asin = identifiers.get('amazon') or identifiers.get('asin') or identifiers.get('mobi-asin')
 
-    title = manifest.get('title') or book.get('title') or 'Untitled'
+    from bookdozer.settings import ensure_tts_title
+    raw_title = manifest.get('title') or book.get('title') or 'Untitled'
+    raw_title_clean = re.sub(r'\s*\[tts\]\s*$', '', str(raw_title), flags=re.IGNORECASE).strip() or 'Untitled'
+    title = raw_title_clean
     subtitle = None
     if ': ' in title and len(title) > 40:
         head, tail = title.split(': ', 1)
         if len(head) >= 4 and len(tail) >= 4:
             title, subtitle = head.strip(), tail.strip()
+    title = ensure_tts_title(title)
 
     raw_rating = book.get('display_rating')
     if raw_rating is None and book.get('rating'):
@@ -158,7 +181,7 @@ def build_abs_metadata(manifest, book=None):
         'authors': _split_authors(manifest.get('author') or book.get('author')),
         'narrators': [narrator_label],
         'series': series_entries,
-        'genres': tags[:8],
+        'genres': (['TTS'] + [g for g in tags if g.lower() not in {'tts', 'bookdozer'}][:7]),
         'publishedYear': _parse_year(book.get('pubdate')),
         'publishedDate': None,
         'publisher': book.get('publisher') or None,
@@ -202,15 +225,18 @@ def _ffmeta_escape(value):
 
 def write_ffmetadata(target_path, manifest, book=None):
     """Build an FFmpeg FFMETADATA1 file with chapter markers and book tags."""
+    from bookdozer.settings import ensure_tts_title
     meta = build_abs_metadata(manifest, book=book)
+    album_name = ensure_tts_title(manifest.get('album_title') or meta['title'])
     lines = [
         ';FFMETADATA1',
-        f"title={_ffmeta_escape(manifest.get('album_title') or meta['title'])}",
-        f"album={_ffmeta_escape(manifest.get('album_title') or meta['title'])}",
+        f"title={_ffmeta_escape(album_name)}",
+        f"album={_ffmeta_escape(album_name)}",
         f"artist={_ffmeta_escape(', '.join(meta['authors']))}",
         f"album_artist={_ffmeta_escape(', '.join(meta['authors']))}",
         f"composer={_ffmeta_escape(', '.join(meta['narrators']))}",
-        'genre=Audiobook',
+        'genre=Audiobook; TTS',
+        'grouping=TTS Generated',
         f"comment={_ffmeta_escape((meta.get('description') or '')[:1000])}",
     ]
     if meta.get('publishedYear'):

@@ -91,26 +91,34 @@ def test_colab_end_to_end_checkpoint_resume_and_atomic_ingest(tmp_path, monkeypa
     assert (done_bundle / 'bundle-complete.json').is_file()
     assert (done_bundle / 'bookdozer.json').is_file()
     assert (done_bundle / 'metadata.json').is_file()
-    assert (done_bundle / 'The Iron Harbor.m4b').is_file()
+    assert (done_bundle / 'The Iron Harbor [TTS].m4b').is_file()
 
     # 4. Dry-run ingest verification passes; corrupting a track must fail closed!
     dry = colab_ingest.ingest_bundle(done_bundle, dry_run=True)
     assert dry['status'] == 'verified_dry_run' and dry['tracks'] == 2
 
-    # 5. Real atomic ingest publishes clean-title folder, ABS metadata.json, M4B, and retains reading-plan.json!
+    # 5. Real atomic ingest publishes clean-title folder, ABS metadata.json, omits redundant M4B
+    #    alongside chapter MP3s (preventing Plex/ABS doubling), and retains reading-plan.json!
     published = colab_ingest.ingest_bundle(done_bundle, dry_run=False, skip_plex=True)
     assert published['status'] == 'published'
     final_dir = Path(published['output_path'])
-    assert final_dir == tmp_path / 'nas_final' / 'J. R. Mercer' / 'The Iron Harbor'
+    assert final_dir == tmp_path / 'nas_final' / 'J. R. Mercer' / 'The Iron Harbor [TTS]'
     assert (final_dir / '001 - Chapter 1.mp3').is_file()
     assert (final_dir / '002 - Chapter 2.mp3').is_file()
     assert (final_dir / 'metadata.json').is_file()
-    assert (final_dir / 'The Iron Harbor.m4b').is_file()
+    assert not (final_dir / 'The Iron Harbor [TTS].m4b').exists()
     assert (tmp_path / 'work' / packet['job_id'] / 'reading-plan.json').is_file()
+
+    # Long titles preserve trailing [TTS] even when truncated by safe_name()
+    from bookdozer.settings import ensure_tts_title, safe_name
+    long_folder = safe_name(ensure_tts_title('A' * 170), 150)
+    assert len(long_folder) <= 150
+    assert long_folder.endswith(' [TTS]')
 
     # Verify ABS metadata contents
     abs_meta = json.loads((final_dir / 'metadata.json').read_text(encoding='utf-8'))
-    assert abs_meta['title'] == 'The Iron Harbor'
+    assert abs_meta['title'] == 'The Iron Harbor [TTS]'
+    assert 'TTS' in abs_meta['tags'] and 'Bookdozer' in abs_meta['tags']
     assert abs_meta['series'] == ['Harbor Chronicles #1']
     assert len(abs_meta['chapters']) == 2
 
@@ -235,7 +243,7 @@ def test_qwen3_end_to_end_segment_split_retry_checkpoint_resume_and_ingest(tmp_p
     assert complete['tts_engine'] == 'qwen3'
     assert complete['retried_segments'] == 1
     done_bundle = done_dir / packet['job_id']
-    assert (done_bundle / 'Shadows of the Keep.m4b').is_file()
+    assert (done_bundle / 'Shadows of the Keep [TTS].m4b').is_file()
 
     # Verify ID3 provenance tags on Chapter 1 MP3
     from mutagen.id3 import ID3
@@ -245,14 +253,21 @@ def test_qwen3_end_to_end_segment_split_retry_checkpoint_resume_and_ingest(tmp_p
     assert txxx['BOOKDOZER_VOICE'] == 'qwen3-baritone-deep'
 
     # 4. Atomic ingest -> clean folder + ABS narrator credits Qwen3-TTS 1.7B Baritone!
-    published = colab_ingest.ingest_bundle(done_bundle, dry_run=False, skip_plex=True)
+    #    Verify explicit publish_m4b=True also publishes & backfills TTS MP4 tags.
+    published = colab_ingest.ingest_bundle(done_bundle, dry_run=False, skip_plex=True, publish_m4b=True)
     assert published['status'] == 'published'
     final_dir = Path(published['output_path'])
-    assert final_dir == tmp_path / 'nas_final' / 'A. V. Sterling' / 'Shadows of the Keep'
+    assert final_dir == tmp_path / 'nas_final' / 'A. V. Sterling' / 'Shadows of the Keep [TTS]'
     abs_meta = json.loads((final_dir / 'metadata.json').read_text(encoding='utf-8'))
     assert abs_meta['narrators'] == ['Bookdozer · Deep Bass-Baritone (Qwen3-TTS 1.7B)']
     assert abs_meta['series'] == ['Keep Trilogy #2']
-    assert (final_dir / 'Shadows of the Keep.m4b').is_file()
+    assert (final_dir / 'Shadows of the Keep [TTS].m4b').is_file()
+    from mutagen.mp4 import MP4
+    mp4 = MP4(str(final_dir / 'Shadows of the Keep [TTS].m4b'))
+    assert mp4['\xa9alb'] == ['Shadows of the Keep [TTS]']
+    assert mp4['\xa9ART'] == ['A. V. Sterling']
+    assert abs_meta['title'] == 'Shadows of the Keep [TTS]'
+    assert 'TTS' in abs_meta['tags'] and 'Bookdozer' in abs_meta['tags']
 
 
 def test_qwen3_segment_splitter_and_audio_sanity_guard():

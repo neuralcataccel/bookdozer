@@ -78,12 +78,23 @@ def verify_bundle(bundle_dir, allow_flagged=False):
     return complete, manifest, plan
 
 
-def ingest_bundle(bundle_dir, dry_run=False, allow_flagged=False, skip_plex=False):
+def ingest_bundle(bundle_dir, dry_run=False, allow_flagged=False, skip_plex=False, publish_m4b=False):
     """Verify and atomically publish one completed Colab bundle into Bookdozer."""
     bundle_dir = Path(bundle_dir)
     complete, manifest, plan = verify_bundle(bundle_dir, allow_flagged=allow_flagged)
+    from bookdozer.settings import normalize_author, ensure_tts_title, safe_name
     job_id = manifest['job_id']
-    relative = Path(manifest['relative_folder'])
+    clean_author = normalize_author(manifest.get('author'))
+    clean_album = ensure_tts_title(manifest.get('album_title') or manifest.get('title'))
+    manifest = dict(manifest)
+    manifest['author'] = clean_author
+    manifest['album_title'] = clean_album
+    orig_rel = Path(manifest['relative_folder'])
+    if (orig_rel.parent.name != safe_name(clean_author, 70)) or ('[tts]' not in orig_rel.name.lower()):
+        relative = Path(safe_name(clean_author, 70)) / safe_name(clean_album, 150)
+        manifest['relative_folder'] = relative.as_posix()
+    else:
+        relative = orig_rel
     final = Path(CONFIG['output_root']) / relative
 
     if dry_run:
@@ -109,17 +120,96 @@ def ingest_bundle(bundle_dir, dry_run=False, allow_flagged=False, skip_plex=Fals
     if stage.exists():
         shutil.rmtree(stage)
     stage.mkdir(parents=True, exist_ok=True)
+    from mutagen.id3 import ID3, TIT1, TPE1, TPE2, TCOM, TALB, TCON, TXXX
+    narrator_short = abs_metadata.narrator_display(manifest, short=True)
+    updated_tracks = []
     for track in manifest['tracks']:
-        shutil.copy2(bundle_dir / track['file'], stage / track['file'])
+        dst_track = stage / track['file']
+        shutil.copy2(bundle_dir / track['file'], dst_track)
+        if dst_track.suffix.lower() == '.mp3':
+            try:
+                id3 = ID3(str(dst_track))
+                has_tts = any(f.desc == 'TTS_GENERATED' for f in id3.getall('TXXX'))
+                cur_alb = str(id3.get('TALB') or '')
+                if not has_tts or '[tts]' not in cur_alb.lower() or str(id3.get('TPE1') or '') != clean_author:
+                    id3.setall('TPE1', [TPE1(encoding=3, text=clean_author)])
+                    id3.setall('TPE2', [TPE2(encoding=3, text=clean_author)])
+                    id3.setall('TALB', [TALB(encoding=3, text=clean_album)])
+                    id3.setall('TCON', [TCON(encoding=3, text=['Audiobook', 'TTS'])])
+                    id3.setall('TIT1', [TIT1(encoding=3, text='TTS Generated')])
+                    id3.setall('TCOM', [TCOM(encoding=3, text=narrator_short)])
+                    id3.delall('TXXX:TTS_GENERATED')
+                    id3.add(TXXX(encoding=3, desc='TTS_GENERATED', text='true'))
+                    id3.delall('TXXX:NARRATOR')
+                    id3.add(TXXX(encoding=3, desc='NARRATOR', text=narrator_short))
+                    id3.save(str(dst_track), v2_version=3)
+                    track = {**track, 'bytes': dst_track.stat().st_size, 'sha256': retention.digest(dst_track)}
+            except Exception:
+                logging.warning('Could not backfill TTS ID3 tags on %s', dst_track.name, exc_info=True)
+        updated_tracks.append(track)
+    manifest['tracks'] = updated_tracks
     has_cover = (bundle_dir / 'cover.jpg').is_file()
     if has_cover:
         shutil.copy2(bundle_dir / 'cover.jpg', stage / 'cover.jpg')
-    shutil.copy2(manifest_path(bundle_dir), stage / MANIFEST_NAME)
-    shutil.copy2(bundle_dir / 'metadata.json', stage / 'metadata.json')
+    (stage / MANIFEST_NAME).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
+    prev_abs = None
+    if (bundle_dir / 'metadata.json').is_file():
+        try:
+            prev_abs = json.loads((bundle_dir / 'metadata.json').read_text(encoding='utf-8'))
+        except Exception:
+            prev_abs = None
+    if prev_abs is not None:
+        prev_abs['title'] = ensure_tts_title(prev_abs.get('title') or manifest.get('title'))
+        prev_abs['authors'] = abs_metadata._split_authors(clean_author)
+        tags_list = [str(t).strip() for t in (prev_abs.get('tags') or []) if str(t).strip()]
+        seen_t = {t.lower() for t in tags_list}
+        for req in ('Bookdozer', 'TTS'):
+            if req.lower() not in seen_t:
+                tags_list.insert(0, req)
+                seen_t.add(req.lower())
+        prev_abs['tags'] = tags_list[:20]
+        genres_list = [str(g).strip() for g in (prev_abs.get('genres') or []) if str(g).strip()]
+        if not any(g.lower() == 'tts' for g in genres_list):
+            genres_list.insert(0, 'TTS')
+        prev_abs['genres'] = genres_list[:8]
+        if not prev_abs.get('narrators'):
+            prev_abs['narrators'] = [abs_metadata.narrator_display(manifest, short=False)]
+        (stage / 'metadata.json').write_text(json.dumps(prev_abs, ensure_ascii=False, indent=2), encoding='utf-8')
+    else:
+        abs_metadata.write_abs_metadata(stage / 'metadata.json', manifest)
     extras = ['metadata.json']
-    if manifest.get('m4b_file') and (bundle_dir / manifest['m4b_file']).is_file():
-        shutil.copy2(bundle_dir / manifest['m4b_file'], stage / manifest['m4b_file'])
+    has_mp3_tracks = any(str(tr.get('file', '')).lower().endswith('.mp3') for tr in manifest['tracks'])
+    # Never publish a redundant .m4b alongside chapter .mp3 tracks by default — doing so
+    # doubles the book inside Plex/Audiobookshelf and can split un-retagged M4Bs into a
+    # second non-[TTS] album.
+    should_copy_m4b = (
+        bool(manifest.get('m4b_file'))
+        and (bundle_dir / manifest['m4b_file']).is_file()
+        and (publish_m4b or not has_mp3_tracks)
+    )
+    if should_copy_m4b:
+        dst_m4b = stage / manifest['m4b_file']
+        shutil.copy2(bundle_dir / manifest['m4b_file'], dst_m4b)
+        try:
+            from mutagen.mp4 import MP4
+            mp4 = MP4(str(dst_m4b))
+            mp4['\xa9nam'] = [clean_album]
+            mp4['\xa9alb'] = [clean_album]
+            mp4['\xa9ART'] = [clean_author]
+            mp4['aART'] = [clean_author]
+            mp4['\xa9wrt'] = [narrator_short]
+            mp4['\xa9gen'] = ['Audiobook; TTS']
+            mp4['\xa9grp'] = ['TTS Generated']
+            mp4.save()
+            manifest['m4b_sha256'] = retention.digest(dst_m4b)
+            (stage / MANIFEST_NAME).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
+        except Exception:
+            logging.warning('Could not backfill TTS MP4 tags on %s', dst_m4b.name, exc_info=True)
         extras.append(manifest['m4b_file'])
+    elif manifest.get('m4b_file'):
+        manifest.pop('m4b_file', None)
+        manifest.pop('m4b_sha256', None)
+        (stage / MANIFEST_NAME).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
 
     worker.verify_staging(stage, manifest['tracks'], has_cover, extras=extras)
     final.parent.mkdir(parents=True, exist_ok=True)

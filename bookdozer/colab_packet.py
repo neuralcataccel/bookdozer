@@ -471,7 +471,9 @@ def build_packet_data(book, source_path, options, cover_path=None, tokenizer_mod
             'chunks': chunk_rows,
         })
 
-    job_stub = {'id': job_id, 'title': book['title'], 'author': book['author'], 'edition_key': edition_key}
+    from bookdozer.settings import normalize_author
+    clean_author = normalize_author(book['author'])
+    job_stub = {'id': job_id, 'title': book['title'], 'author': clean_author, 'edition_key': edition_key}
     album_title, relative = worker.output_names(job_stub, opts)
 
     cover_b64 = None
@@ -488,7 +490,7 @@ def build_packet_data(book, source_path, options, cover_path=None, tokenizer_mod
         'edition_key': edition_key,
         'calibre_id': book.get('id'),
         'title': book['title'],
-        'author': book['author'],
+        'author': clean_author,
         'album_title': album_title,
         'relative_folder': relative.as_posix(),
         'genre_bucket': genre_bucket,
@@ -551,7 +553,7 @@ def write_packet(packet, queue_dir):
 
 
 def prepare_book_packet(book_id, queue_dir, engine='qwen3', voice=None, speaker=None, instruct=None,
-                        style=None, pace=None, build_m4b=True, auto_pronunciation=True, force=False):
+                        style=None, pace=None, build_m4b=False, auto_pronunciation=True, force=False):
     """End-to-end local prep for one Calibre book_id (defaults to Qwen3-TTS 1.7B CustomVoice)."""
     book = catalogue.get(book_id, detail=True)
     if not book:
@@ -598,7 +600,7 @@ def prepare_book_packet(book_id, queue_dir, engine='qwen3', voice=None, speaker=
         'job_id': packet['job_id'],
         'book_id': book_id,
         'title': book['title'],
-        'author': book['author'],
+        'author': packet['author'],
         'tts_engine': packet['tts_engine'],
         'voice': packet['voice'],
         'instruct': packet.get('instruct', ''),
@@ -626,7 +628,7 @@ def stage_book_for_colab(book_id, voice=None, style=None, pace=None, upload=True
         voice=voice,
         style=style,
         pace=pace,
-        build_m4b=True,
+        build_m4b=False,
         auto_pronunciation=False,
         force=force,
     )
@@ -725,7 +727,7 @@ if __name__ == '__main__':
     if not book_ids:
         parser.error('Provide one or more Calibre book_ids or --from-priority-top N.')
 
-    build_m4b = False if args.no_m4b else True
+    build_m4b = bool(getattr(args, 'm4b', False)) and not bool(args.no_m4b)
     results = []
     for bid in book_ids:
         try:
