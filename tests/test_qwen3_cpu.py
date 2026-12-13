@@ -124,3 +124,14 @@ def test_cpu_runs_batch_more_by_default(monkeypatch):
     monkeypatch.setitem(qwen3_local.CONFIG, 'qwen3_batch_size', 6)
     monkeypatch.setitem(qwen3_local.CONFIG, 'qwen3_chapter_group', 1)
     assert (qwen3_local.default_batch_size(), qwen3_local.chapter_group()) == (6, 2)
+
+
+def test_convert_keeps_the_main_runtimes_qwen3_engine(tmp_path, monkeypatch):
+    from bookdozer import cli
+    monkeypatch.setattr(qwen3_local, 'RUNTIME', tmp_path)
+    for key in ('qwen3_python', 'qwen3_voices_dir', 'qwen3_hf_cache'):
+        monkeypatch.delitem(qwen3_local.CONFIG, key, raising=False)
+    env = cli.shared_qwen3_env()
+    assert env['BOOKDOZER_QWEN3_VOICES_DIR'] == str(tmp_path / 'data' / 'voices')
+    assert env['BOOKDOZER_QWEN3_HF_CACHE'] == str(tmp_path / 'models' / 'hf_cache')
+    assert env['BOOKDOZER_QWEN3_PYTHON'].startswith(str(tmp_path / 'qwen3-env'))
