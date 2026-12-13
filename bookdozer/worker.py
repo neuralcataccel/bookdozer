@@ -380,7 +380,7 @@ def process_book(job):
         store.update_job(job['id'], message=f"Chapter {cidx} of {len(chapters)} · {chapter['title']}")
         if speech.is_qwen3(options):
             from bookdozer import pronunciation
-            q_group = max(2, int(CONFIG.get('qwen3_chapter_group', 4)))
+            q_group = qwen3_local.chapter_group()
             n_chunks = len(chapter['chunks'])
             tidx = 0
             while tidx < n_chunks:

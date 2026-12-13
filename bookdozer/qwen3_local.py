@@ -55,6 +55,23 @@ def forced_cpu():
     return configured_device() == 'cpu'
 
 
+# On a CPU, one segment at a time leaves most cores idle. On a 16-core Ryzen AI Max+ 395 with 16
+# threads, 1 segment at a time ran at 0.36x real time, 8 at 1.6x, 16 at 2.2x and 32 at 2.5x, so CPU
+# runs batch far more than the GPU defaults (2 segments, 4 chunks a request).
+CPU_BATCH_SIZE = 32
+CPU_CHAPTER_GROUP = 16
+
+
+def default_batch_size():
+    """Segments the worker narrates at once (qwen3_batch_size)."""
+    return int(CONFIG.get('qwen3_batch_size') or (CPU_BATCH_SIZE if forced_cpu() else 2))
+
+
+def chapter_group():
+    """Chunks the book worker sends in one request (qwen3_chapter_group), so a batch has segments to fill it."""
+    return max(2, int(CONFIG.get('qwen3_chapter_group') or (CPU_CHAPTER_GROUP if forced_cpu() else 4)))
+
+
 def available():
     """Return True if the isolated local Qwen3 environment and voice anchors are present."""
     py = env_python()
@@ -240,7 +257,7 @@ def render(text, options, out_path, pause_seconds=0.0):
         'language': options.get('language', 'English'),
         'pause_seconds': float(pause_seconds or 0.0),
         'output_wav': str(Path(out_path)),
-        'batch_size': int(CONFIG.get('qwen3_batch_size', 2)),
+        'batch_size': default_batch_size(),
     }
     t0 = time.perf_counter()
     resp = _send_request(payload)
@@ -271,7 +288,7 @@ def render_batch(items, options, batch_size=None):
         'speaker': spec['speaker'],
         'instruct': options.get('instruct') or spec.get('instruct', ''),
         'language': options.get('language', 'English'),
-        'batch_size': int(batch_size or CONFIG.get('qwen3_batch_size', 2)),
+        'batch_size': int(batch_size or default_batch_size()),
     }
     resp = _send_request(payload)
     return [(float(r['audio_seconds']), float(r['synthesis_seconds'])) for r in resp['results']]

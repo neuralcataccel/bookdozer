@@ -110,3 +110,17 @@ def test_model_loads_on_the_cpu_without_touching_cuda(tmp_path, monkeypatch):
 
     runner.unload()
     assert cuda_calls == []
+
+
+def test_cpu_runs_batch_more_by_default(monkeypatch):
+    monkeypatch.setitem(qwen3_local.CONFIG, 'qwen3_batch_size', None)
+    monkeypatch.setitem(qwen3_local.CONFIG, 'qwen3_chapter_group', None)
+    monkeypatch.setitem(qwen3_local.CONFIG, 'qwen3_device', 'auto')
+    assert (qwen3_local.default_batch_size(), qwen3_local.chapter_group()) == (2, 4)
+
+    monkeypatch.setitem(qwen3_local.CONFIG, 'qwen3_device', 'cpu')
+    assert (qwen3_local.default_batch_size(), qwen3_local.chapter_group()) == (32, 16)
+
+    monkeypatch.setitem(qwen3_local.CONFIG, 'qwen3_batch_size', 6)
+    monkeypatch.setitem(qwen3_local.CONFIG, 'qwen3_chapter_group', 1)
+    assert (qwen3_local.default_batch_size(), qwen3_local.chapter_group()) == (6, 2)

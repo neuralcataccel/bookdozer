@@ -56,6 +56,8 @@ Each book folder contains:
 | `qwen3_python` | `runtime_root/qwen3-env/.../python` | Interpreter with `qwen-tts` and PyTorch (CUDA, or CPU-only for `qwen3_device: cpu`). In the GPU image this is the system Python. |
 | `qwen3_device` | `auto` | Where local Qwen3 runs: `auto` uses a CUDA GPU when PyTorch sees one and the CPU otherwise; `cuda` or `cpu` forces one. See [Qwen3 on the CPU](#qwen3-on-the-cpu). |
 | `qwen3_cpu_threads` | half the logical CPUs | Threads Qwen3 uses on the CPU. |
+| `qwen3_batch_size` | 2 (32 with `qwen3_device: cpu`) | Segments the local Qwen3 worker narrates at once. |
+| `qwen3_chapter_group` | 4 (16 with `qwen3_device: cpu`) | Chunks of a chapter sent to the worker together, so a batch has segments to fill it. |
 | `qwen3_voices_dir` | `runtime_root/data/voices` | Narrator anchors (`bookdozer download-voices`). |
 | `gpu_guard` | `{"type": "none"}` | Holds GPU work while another workload needs the card. Options: `{"type": "frigate", "container": "frigate", "max_skipped_fps": 2}`, or `{"type": "command", "command": [...]}`, which admits work while the command exits 0. |
 | `contextual_pauses`, `jev_url`, `jev_connection_file` | off | Optional hosted decision model for context-aware pauses and pronunciation review. It is called through an OpenAI-compatible gateway, and only when all three are set. |
@@ -72,7 +74,7 @@ python -m venv ~/.bookdozer/qwen3-env              # Python 3.12 (Windows: ...\.
 bookdozer download-voices
 ```
 
-Then set `qwen3_device` to `cpu` (or leave it `auto`: a CPU-only PyTorch sees no GPU) and pick a Qwen3 narrator. The model runs in bfloat16, which is fastest on CPUs with AVX-512 BF16 (AMD Zen 4 and later, recent Intel Xeons). Set `qwen3_device` to `cpu` explicitly when PyTorch reports a GPU it can't use, such as a Radeon whose ROCm driver fails.
+Then set `qwen3_device` to `cpu` and pick a Qwen3 narrator. Leaving it `auto` also runs on the CPU when PyTorch sees no GPU, but keeps the GPU's small batches, and narrating many segments at once is what makes the CPU usable. The model runs in bfloat16, which is fastest on CPUs with AVX-512 BF16 (AMD Zen 4 and later, recent Intel Xeons). Set `qwen3_device` to `cpu` explicitly when PyTorch reports a GPU it can't use, such as a Radeon whose ROCm driver fails.
 
 ## Access
 
