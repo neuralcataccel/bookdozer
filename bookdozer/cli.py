@@ -105,7 +105,7 @@ def convert(args):
     if speech.is_qwen3({'voice': args.voice}):
         from bookdozer import qwen3_local
         if not qwen3_local.available():
-            print('Qwen3 voices need the local Qwen3 GPU engine (see docs/configuration.md); try a Kokoro voice.', file=sys.stderr)
+            print('Qwen3 voices need the local Qwen3 engine, on a GPU or the CPU (see docs/configuration.md); try a Kokoro voice.', file=sys.stderr)
             return 2
     else:
         ensure_kokoro(log=lambda m: print(m, flush=True))
@@ -178,7 +178,7 @@ def build_parser():
     p.set_defaults(func=show_config)
     p = sub.add_parser('download-models', help='Download and verify the Kokoro speech model (~340 MB).')
     p.set_defaults(func=download_models)
-    p = sub.add_parser('download-voices', help='Install the Qwen3 narrator voice anchors (needs the GPU engine to use).')
+    p = sub.add_parser('download-voices', help='Install the Qwen3 narrator voice anchors (needs the local Qwen3 engine or Colab to use).')
     p.set_defaults(func=download_voices)
     p = sub.add_parser('convert', help='Narrate a single EPUB/TXT file to a chaptered audiobook folder.')
     p.add_argument('ebook')

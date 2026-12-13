@@ -56,6 +56,10 @@ DEFAULTS = {
     'abs_library_id': '',
     'cpu_threads': min(6, os.cpu_count() or 2),
     'speech_backend': 'cpu',
+    # Local Qwen3-TTS: "auto" uses a CUDA GPU when PyTorch sees one and the CPU otherwise; "cuda" or "cpu" forces one.
+    # On the CPU, qwen3_cpu_threads (0 = half the logical CPUs) sets how many threads it uses.
+    'qwen3_device': 'auto',
+    'qwen3_cpu_threads': 0,
     'intermediate_retention_hours': 0,
     'model_sha256': KOKORO_MODEL_SHA256,
     'voices_sha256': KOKORO_VOICES_SHA256,

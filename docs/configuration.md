@@ -53,11 +53,26 @@ Each book folder contains:
 | `cpu_threads` | `min(6, cores)` | ONNX Runtime threads. |
 | `web_voices` | `auto` | `auto` shows the Qwen3 narrators when the local Qwen3 engine is installed and Kokoro voices otherwise. Other values: `qwen3`, `kokoro`, `all`. |
 | `default_voice` | — | Preselected narrator. |
-| `qwen3_python` | `runtime_root/qwen3-env/.../python` | Interpreter with `qwen-tts` and CUDA PyTorch. In the GPU image this is the system Python. |
+| `qwen3_python` | `runtime_root/qwen3-env/.../python` | Interpreter with `qwen-tts` and PyTorch (CUDA, or CPU-only for `qwen3_device: cpu`). In the GPU image this is the system Python. |
+| `qwen3_device` | `auto` | Where local Qwen3 runs: `auto` uses a CUDA GPU when PyTorch sees one and the CPU otherwise; `cuda` or `cpu` forces one. See [Qwen3 on the CPU](#qwen3-on-the-cpu). |
+| `qwen3_cpu_threads` | half the logical CPUs | Threads Qwen3 uses on the CPU. |
 | `qwen3_voices_dir` | `runtime_root/data/voices` | Narrator anchors (`bookdozer download-voices`). |
 | `gpu_guard` | `{"type": "none"}` | Holds GPU work while another workload needs the card. Options: `{"type": "frigate", "container": "frigate", "max_skipped_fps": 2}`, or `{"type": "command", "command": [...]}`, which admits work while the command exits 0. |
 | `contextual_pauses`, `jev_url`, `jev_connection_file` | off | Optional hosted decision model for context-aware pauses and pronunciation review. It is called through an OpenAI-compatible gateway, and only when all three are set. |
 | `auto_download_models`, `auto_download_voices` | off (on in Docker) | Fetch and verify model files on start. |
+
+### Qwen3 on the CPU
+
+Without an NVIDIA GPU, the Qwen3 narrators can run on the CPU. It's slow, well under real time, so it suits an occasional book left to run overnight rather than a whole library. Install a CPU-only Qwen3 environment and the narrator voices:
+
+```bash
+python -m venv ~/.bookdozer/qwen3-env              # Python 3.12 (Windows: ...\.bookdozer\qwen3-env)
+~/.bookdozer/qwen3-env/bin/pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+~/.bookdozer/qwen3-env/bin/pip install qwen-tts==0.1.1 transformers==4.57.3 accelerate==1.12.0
+bookdozer download-voices
+```
+
+Then set `qwen3_device` to `cpu` (or leave it `auto`: a CPU-only PyTorch sees no GPU) and pick a Qwen3 narrator. The model runs in bfloat16, which is fastest on CPUs with AVX-512 BF16 (AMD Zen 4 and later, recent Intel Xeons). Set `qwen3_device` to `cpu` explicitly when PyTorch reports a GPU it can't use, such as a Radeon whose ROCm driver fails.
 
 ## Access
 

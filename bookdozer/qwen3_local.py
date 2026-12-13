@@ -1,8 +1,8 @@
-"""Host client for local CUDA Qwen3-TTS 1.7B Baritone synthesis (0 Colab CUs).
+"""Host client for local Qwen3-TTS 1.7B Baritone synthesis (0 Colab CUs), on a CUDA GPU or the CPU.
 
 Spawns `qwen3_local_server.py` inside `RUNTIME/qwen3-env/Scripts/python.exe` on demand,
 checks the optional GPU guard before each chunk, and auto-terminates after idle timeout
-so GPU VRAM drops back to 0 MB whenever Bookdozer is idle.
+so GPU VRAM drops back to 0 MB whenever Bookdozer is idle. `qwen3_device` chooses the device.
 """
 import hashlib
 import json
@@ -19,6 +19,7 @@ from bookdozer.settings import CONFIG, PACKAGE, RUNTIME
 from bookdozer.speech_engines import QWEN3_BASE_MODEL_ID, QWEN3_MODEL_ID
 
 QWEN3_LOCAL_RUNTIME = 'qwen3-tts-1.7b-local-cuda-1'
+QWEN3_LOCAL_CPU_RUNTIME = 'qwen3-tts-1.7b-local-cpu-1'
 IDLE_UNLOAD_SECONDS = 180.0
 
 _LOCK = threading.Lock()
@@ -45,8 +46,17 @@ def hf_cache_dir():
     return Path(CONFIG.get('qwen3_hf_cache', RUNTIME / 'models' / 'hf_cache'))
 
 
+def configured_device():
+    """The configured qwen3_device: "auto" (the default), "cuda" or "cpu"."""
+    return str(CONFIG.get('qwen3_device') or 'auto').strip().lower()
+
+
+def forced_cpu():
+    return configured_device() == 'cpu'
+
+
 def available():
-    """Return True if the isolated local Qwen3 CUDA environment and voice anchors are present."""
+    """Return True if the isolated local Qwen3 environment and voice anchors are present."""
     py = env_python()
     if not py.is_file():
         return False
@@ -67,7 +77,7 @@ def descriptor(voice_id=None):
     spec = voice_casting.qwen3_voice_spec(voice_id or voice_casting.QWEN3_DEFAULT_VOICE)
     is_base = spec['mode'] == 'base_clone'
     return {
-        'runtime': QWEN3_LOCAL_RUNTIME,
+        'runtime': QWEN3_LOCAL_CPU_RUNTIME if forced_cpu() else QWEN3_LOCAL_RUNTIME,
         'model': QWEN3_BASE_MODEL_ID if is_base else QWEN3_MODEL_ID,
         'mode': spec['mode'],
         'voice_id': spec['id'],
@@ -121,23 +131,40 @@ def shutdown():
             pass
 
 
+def server_env(base):
+    """Environment for the Qwen3 worker: the host's, plus the device, CPU threads and CUDA allocator settings."""
+    env = dict(base)
+    env.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True,max_split_size_mb:128')
+    env['BOOKDOZER_QWEN3_DEVICE'] = configured_device()
+    threads = CONFIG.get('qwen3_cpu_threads')
+    if threads:
+        env['BOOKDOZER_QWEN3_CPU_THREADS'] = str(threads)
+    vram_frac = CONFIG.get('qwen3_vram_fraction', 0.48)
+    if vram_frac is not None:
+        env['BOOKDOZER_QWEN3_VRAM_FRACTION'] = str(vram_frac)
+    return env
+
+
+def _gpu_guard_blocks():
+    """The GPU guard holds Qwen3 work while another workload needs the card; it has no say over the CPU."""
+    if forced_cpu():
+        return False
+    return CONFIG.get('qwen3_check_gpu_guard', CONFIG.get('qwen3_check_frigate', True)) and not gpu_guard.available()
+
+
 def _ensure_process():
     global _PROC
     if _PROC is not None and _PROC.poll() is None:
         return _PROC
     py = env_python()
     if not py.is_file():
-        raise Qwen3Unavailable('Local Qwen3 CUDA environment is not installed.')
+        raise Qwen3Unavailable('Local Qwen3 environment is not installed.')
     server_script = PACKAGE / 'qwen3_local_server.py'
     log_dir = RUNTIME / 'logs'
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / 'qwen3-local.log'
     log_fh = log_path.open('a', encoding='utf-8')
-    env = os.environ.copy()
-    env.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True,max_split_size_mb:128')
-    vram_frac = CONFIG.get('qwen3_vram_fraction', 0.48)
-    if vram_frac is not None:
-        env['BOOKDOZER_QWEN3_VRAM_FRACTION'] = str(vram_frac)
+    env = server_env(os.environ)
     try:
         proc = subprocess.Popen(
             [str(py), str(server_script), str(voices_dir()), str(hf_cache_dir())],
@@ -155,15 +182,15 @@ def _ensure_process():
     ready_line = proc.stdout.readline()
     if not ready_line:
         proc.kill()
-        raise Qwen3Unavailable(f'Local Qwen3 GPU worker failed to start (see {log_path}).')
+        raise Qwen3Unavailable(f'Local Qwen3 worker failed to start (see {log_path}).')
     try:
         ready = json.loads(ready_line)
     except ValueError as exc:
         proc.kill()
-        raise Qwen3Unavailable(f'Local Qwen3 GPU worker sent invalid handshake: {ready_line[:200]}') from exc
+        raise Qwen3Unavailable(f'Local Qwen3 worker sent invalid handshake: {ready_line[:200]}') from exc
     if not ready.get('ok'):
         proc.kill()
-        raise Qwen3Unavailable(f'Local Qwen3 GPU worker startup error: {ready.get("error")}')
+        raise Qwen3Unavailable(f'Local Qwen3 worker startup error: {ready.get("error")}')
     _PROC = proc
     return _PROC
 
@@ -179,16 +206,16 @@ def _send_request(payload):
             proc.stdin.flush()
             resp_line = proc.stdout.readline()
         except OSError as exc:
-            logging.warning('Local Qwen3 GPU worker pipe broken; restarting: %s', exc)
+            logging.warning('Local Qwen3 worker pipe broken; restarting: %s', exc)
             try:
                 proc.kill()
             except Exception:
                 pass
             globals()['_PROC'] = None
-            raise Qwen3Unavailable('Local Qwen3 GPU worker disconnected; will retry safely.') from exc
+            raise Qwen3Unavailable('Local Qwen3 worker disconnected; will retry safely.') from exc
         if not resp_line:
             globals()['_PROC'] = None
-            raise Qwen3Unavailable('Local Qwen3 GPU worker exited unexpectedly (see logs/qwen3-local.log).')
+            raise Qwen3Unavailable('Local Qwen3 worker exited unexpectedly (see logs/qwen3-local.log).')
         resp = json.loads(resp_line)
         _schedule_idle_shutdown()
     if not resp.get('ok'):
@@ -197,8 +224,8 @@ def _send_request(payload):
 
 
 def render(text, options, out_path, pause_seconds=0.0):
-    """Render one text chunk to `out_path` (24 kHz PCM-16 WAV) using the local CUDA GPU."""
-    if CONFIG.get('qwen3_check_gpu_guard', CONFIG.get('qwen3_check_frigate', True)) and not gpu_guard.available():
+    """Render one text chunk to `out_path` (24 kHz PCM-16 WAV) on the local GPU or CPU."""
+    if _gpu_guard_blocks():
         shutdown()
         raise Qwen3Unavailable('Waiting for camera/GPU headroom; completed audio is retained.')
 
@@ -221,10 +248,10 @@ def render(text, options, out_path, pause_seconds=0.0):
 
 
 def render_batch(items, options, batch_size=None):
-    """Render a batch of chunks `[{text, output_wav, pause_seconds}]` using length-bucketed GPU batching."""
+    """Render a batch of chunks `[{text, output_wav, pause_seconds}]` using length-bucketed batching."""
     if not items:
         return []
-    if CONFIG.get('qwen3_check_gpu_guard', CONFIG.get('qwen3_check_frigate', True)) and not gpu_guard.available():
+    if _gpu_guard_blocks():
         shutdown()
         raise Qwen3Unavailable('Waiting for camera/GPU headroom; completed audio is retained.')
 

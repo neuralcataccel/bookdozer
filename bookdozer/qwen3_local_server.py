@@ -1,8 +1,12 @@
-"""On-demand local CUDA synthesis server for Qwen3-TTS 1.7B Baritone voices.
+"""On-demand local synthesis server for Qwen3-TTS 1.7B Baritone voices, on a CUDA GPU or the CPU.
 
 Runs inside the isolated RUNTIME/qwen3-env interpreter via newline-delimited
 JSON on stdin/stdout (no network port needed). Automatically unloads models when switching
 between Base voice-clone and CustomVoice so at most one 1.7B model occupies VRAM (~4.5 GB).
+
+BOOKDOZER_QWEN3_DEVICE picks the device: `auto` (default) uses CUDA when PyTorch sees a GPU and the
+CPU otherwise, `cuda` requires a GPU, and `cpu` never touches one. The CPU is several times slower
+than real time, but it needs no GPU at all, which suits occasional books on a machine without one.
 """
 import gc
 import hashlib
@@ -113,15 +117,42 @@ def segment_audio_ok(text, wav, sr):
     return True, 'ok'
 
 
+def resolve_device(requested, cuda_available):
+    """Map the configured device (`auto`, `cuda` or `cpu`) to a torch device string."""
+    requested = str(requested or 'auto').strip().lower()
+    if requested == 'cpu':
+        return 'cpu'
+    if requested in ('cuda', 'gpu') or requested.startswith('cuda:'):
+        if not cuda_available:
+            raise RuntimeError('CUDA GPU is not available in qwen3-env (set qwen3_device to "cpu" or "auto").')
+        return requested if requested.startswith('cuda:') else 'cuda:0'
+    if requested != 'auto':
+        raise ValueError(f'Unknown qwen3_device {requested!r}: use "auto", "cuda" or "cpu".')
+    return 'cuda:0' if cuda_available else 'cpu'
+
+
+def cpu_threads(configured=None, cpu_count=None):
+    """Threads for CPU synthesis: the configured number, else half the logical CPUs (at least 1)."""
+    try:
+        n = int(configured or 0)
+    except (TypeError, ValueError):
+        n = 0
+    if n > 0:
+        return n
+    return max(1, (cpu_count or os.cpu_count() or 2) // 2)
+
+
 class LocalQwen3Runner:
-    def __init__(self, voices_dir, hf_cache_dir, device='cuda:0'):
+    def __init__(self, voices_dir, hf_cache_dir, device=None):
         self.voices_dir = Path(voices_dir)
         self.hf_cache_dir = Path(hf_cache_dir)
         self.hf_cache_dir.mkdir(parents=True, exist_ok=True)
         os.environ['HF_HOME'] = str(self.hf_cache_dir)
         os.environ['HUGGINGFACE_HUB_CACHE'] = str(self.hf_cache_dir / 'hub')
         os.environ.pop('TRANSFORMERS_CACHE', None)
-        self.device = device
+        # Resolved on the first model load, so starting the server never imports torch.
+        self.requested_device = device or os.environ.get('BOOKDOZER_QWEN3_DEVICE', 'auto')
+        self.device = None
         self.loaded_model_id = None
         self.model = None
         self.prompt_cache = {}
@@ -134,9 +165,16 @@ class LocalQwen3Runner:
             self.loaded_model_id = None
             self.prompt_cache.clear()
             gc.collect()
+            self._empty_cuda_cache()
+
+    @property
+    def on_cuda(self):
+        return bool(self.device and self.device.startswith('cuda'))
+
+    def _empty_cuda_cache(self):
+        if self.on_cuda:
             import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            torch.cuda.empty_cache()
 
     def _ensure_model(self, model_id):
         if self.loaded_model_id == model_id and self.model is not None:
@@ -145,22 +183,25 @@ class LocalQwen3Runner:
         import torch
         from huggingface_hub import snapshot_download
         from qwen_tts import Qwen3TTSModel
-        if not torch.cuda.is_available():
-            raise RuntimeError('CUDA GPU is not available in qwen3-env.')
-        try:
-            frac = float(os.environ.get('BOOKDOZER_QWEN3_VRAM_FRACTION', '0.48') or 0)
-            if 0.05 < frac < 1.0:
-                torch.cuda.set_per_process_memory_fraction(frac, 0)
-        except Exception:
-            pass
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
+        self.device = resolve_device(self.requested_device, torch.cuda.is_available())
+        if self.on_cuda:
+            try:
+                frac = float(os.environ.get('BOOKDOZER_QWEN3_VRAM_FRACTION', '0.48') or 0)
+                if 0.05 < frac < 1.0:
+                    torch.cuda.set_per_process_memory_fraction(frac, 0)
+            except Exception:
+                pass
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        else:
+            torch.set_num_threads(cpu_threads(os.environ.get('BOOKDOZER_QWEN3_CPU_THREADS')))
+            dtype = torch.bfloat16
         try:
             torch.set_float32_matmul_precision('high')
         except Exception:
             pass
         local_dir = snapshot_download(repo_id=model_id, cache_dir=str(self.hf_cache_dir / 'hub'))
-        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
         import importlib.util as _iu
         attn_impl = 'flash_attention_2' if _iu.find_spec('flash_attn') is not None else 'sdpa'
         try:
@@ -180,7 +221,7 @@ class LocalQwen3Runner:
         has_cc = any(_shutil.which(c) for c in (os.environ.get('CC') or '', 'gcc', 'cc', 'clang', 'cl') if c)
         # Opt-in on local GPUs: WSL2 Docker mounts libcuda.so.1 without an unversioned libcuda.so
         # linker symlink, which breaks Triton/Inductor (-lcuda) and adds ~600 MB VRAM overhead.
-        if has_cc and os.environ.get('BOOKDOZER_QWEN3_COMPILE', '0') == '1':
+        if self.on_cuda and has_cc and os.environ.get('BOOKDOZER_QWEN3_COMPILE', '0') == '1':
             try:
                 cp = getattr(getattr(getattr(self.model, 'model', None), 'talker', None), 'code_predictor', None)
                 cp_inner = getattr(cp, 'model', None)
@@ -262,9 +303,8 @@ class LocalQwen3Runner:
         return wavs[0], sr
 
     def _render_segments_batched(self, seg_texts, mode, voice_ref_id, speaker, instruct, language='English', batch_size=2):
-        """Length-bucketed batched GPU synthesis with automatic CUDA OOM backoff and sanity retries."""
+        """Length-bucketed batched synthesis with automatic CUDA OOM backoff and sanity retries."""
         import numpy as np
-        import torch
         if not seg_texts:
             return [], RATE, 0
         order = sorted(range(len(seg_texts)), key=lambda i: len(seg_texts[i]))
@@ -282,7 +322,7 @@ class LocalQwen3Runner:
                 pos += len(b_idx)
             except RuntimeError as exc:
                 if 'out of memory' in str(exc).lower() and cur_bs > 1:
-                    torch.cuda.empty_cache()
+                    self._empty_cuda_cache()
                     cur_bs = max(1, cur_bs // 2)
                 else:
                     raise
@@ -375,9 +415,8 @@ class LocalQwen3Runner:
         for r in results:
             share = (r['audio_seconds'] / total_audio) if total_audio > 0 else (1.0 / len(results))
             r['synthesis_seconds'] = elapsed * share
-        vram_mb = round(torch.cuda.memory_allocated() / (1024 * 1024), 1) if torch.cuda.is_available() else 0.0
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        vram_mb = round(torch.cuda.memory_allocated() / (1024 * 1024), 1) if self.on_cuda else 0.0
+        self._empty_cuda_cache()
         return {
             'ok': True,
             'results': results,
@@ -387,6 +426,7 @@ class LocalQwen3Runner:
             'retries': retries,
             'vram_mb': vram_mb,
             'model_id': model_id,
+            'device': self.device,
         }
 
     def render(self, req):
@@ -412,6 +452,7 @@ class LocalQwen3Runner:
             'retries': res['retries'],
             'vram_mb': res['vram_mb'],
             'model_id': res['model_id'],
+            'device': res['device'],
         }
 
 
@@ -446,6 +487,7 @@ def main():
                     'ok': True,
                     'cuda': bool(torch.cuda.is_available()),
                     'gpu': torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+                    'device': runner.device,
                     'loaded_model': runner.loaded_model_id,
                 }
             elif cmd == 'unload':
