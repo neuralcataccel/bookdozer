@@ -27,7 +27,7 @@ Commercial narration costs $50–$150 per book. Most open-source ebook-to-audio 
 
 It runs on your own hardware. Ordinary narration makes no cloud calls and costs no API fees.
 
-- **Good narration.** Choose between two engines. [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) runs fast on CPU. [Qwen3-TTS 1.7B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) needs an NVIDIA GPU or Google Colab and clones a fixed narrator voice, so every book in a series sounds the same.
+- **Good narration.** Choose between two engines. [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) runs fast on CPU. [Qwen3-TTS 1.7B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) runs best on an NVIDIA GPU or Google Colab, also runs on a strong CPU ([setup](docs/configuration.md#qwen3-on-the-cpu)), and clones a fixed narrator voice, so every book in a series sounds the same.
 - **Built for big libraries.**
   - It indexes tens of thousands of Calibre books, collapses duplicate editions and flags books you already own as audio.
   - It ranks what to narrate first from your reading lists, ratings and popularity.
@@ -122,6 +122,7 @@ Measured on one machine (Ryzen 9 7900X, RTX 4070 Ti). Your numbers will differ.
 | Kokoro ONNX, 6 CPU threads | ~5× real time | A 7h48m novel took 96 minutes |
 | Kokoro native CUDA | ~8× the CPU adapter | Resident renderer container |
 | Qwen3-TTS 1.7B, Colab A100 | several × real time | Batched by length; see [docs/colab.md](docs/colab.md) for compute-unit estimates |
+| Qwen3-TTS 1.7B, CPU (16 threads, Ryzen AI Max+ 395) | ~1.6× real time | An 8.5-minute chapter took 5.3 minutes, model load included; `qwen3_device: cpu`, 32 segments at once |
 
 ## Limits
 

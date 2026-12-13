@@ -39,6 +39,7 @@
 |---|---|---|
 | Kokoro (CPU) | 4 cores, 4 GB RAM | 8+ cores |
 | Qwen3-TTS (GPU) | NVIDIA, 8 GB VRAM | 12 GB+ VRAM, or Colab L4/A100 |
+| Qwen3-TTS (CPU) | A modern multi-core CPU (slow) | 16+ cores with AVX-512 BF16: ~1.6× real time on a Ryzen AI Max+ 395 |
 | Disk | 2 GB + your audiobooks | about 1.7 GB of scratch per 10 hours of audio while narrating |
 
 ## Next steps

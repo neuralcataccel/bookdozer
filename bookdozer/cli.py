@@ -72,6 +72,20 @@ def download_models(args):
     return 0
 
 
+def shared_qwen3_env():
+    """The main runtime's Qwen3 environment, narrator voices and model cache, as BOOKDOZER_ variables.
+
+    `convert` moves the runtime root to a throwaway folder, and these paths default to inside it, so
+    without this the CLI never finds the local Qwen3 engine that `download-voices` and setup installed.
+    """
+    from bookdozer import qwen3_local
+    return {
+        'BOOKDOZER_QWEN3_PYTHON': str(qwen3_local.env_python()),
+        'BOOKDOZER_QWEN3_VOICES_DIR': str(qwen3_local.voices_dir()),
+        'BOOKDOZER_QWEN3_HF_CACHE': str(qwen3_local.hf_cache_dir()),
+    }
+
+
 def convert(args):
     """Narrate one ebook file without the web app: a private, throwaway catalog around the file."""
     from pathlib import Path
@@ -82,6 +96,8 @@ def convert(args):
     from bookdozer import settings as _settings
     runtime = Path(_settings.CONFIG['runtime_root'])
     # Isolate the catalog/queue from any running server, but share downloaded models.
+    for key, value in shared_qwen3_env().items():
+        os.environ.setdefault(key, value)
     os.environ.update({
         'BOOKDOZER_RUNTIME_ROOT': str(runtime / 'cli' / source.stem[:40].replace(' ', '_')),
         'BOOKDOZER_MODELS_ROOT': str(_settings.MODELS),
@@ -105,7 +121,7 @@ def convert(args):
     if speech.is_qwen3({'voice': args.voice}):
         from bookdozer import qwen3_local
         if not qwen3_local.available():
-            print('Qwen3 voices need the local Qwen3 GPU engine (see docs/configuration.md); try a Kokoro voice.', file=sys.stderr)
+            print('Qwen3 voices need the local Qwen3 engine, on a GPU or the CPU (see docs/configuration.md); try a Kokoro voice.', file=sys.stderr)
             return 2
     else:
         ensure_kokoro(log=lambda m: print(m, flush=True))
@@ -178,7 +194,7 @@ def build_parser():
     p.set_defaults(func=show_config)
     p = sub.add_parser('download-models', help='Download and verify the Kokoro speech model (~340 MB).')
     p.set_defaults(func=download_models)
-    p = sub.add_parser('download-voices', help='Install the Qwen3 narrator voice anchors (needs the GPU engine to use).')
+    p = sub.add_parser('download-voices', help='Install the Qwen3 narrator voice anchors (needs the local Qwen3 engine or Colab to use).')
     p.set_defaults(func=download_voices)
     p = sub.add_parser('convert', help='Narrate a single EPUB/TXT file to a chaptered audiobook folder.')
     p.add_argument('ebook')
